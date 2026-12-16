@@ -1,0 +1,14 @@
+# M5Stack Cardputer: ESP32-S3FN8 -- 8 MB quad flash, no PSRAM (confirmed over the boot ROM:
+# flash_id reports 8 MB, espefuse reports PSRAM_CAPACITY=0 / PKG_VERSION=0).
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+# The shared defaults turn SPIRAM on; this chip has none, and asking for it only wastes boot time
+# and makes heap_caps_get_free_size(MALLOC_CAP_SPIRAM) look like a deliberate zero instead of a
+# feature that was never compiled in.
+# CONFIG_SPIRAM is not set
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="boards/cardputer/partitions.csv"
+# The app panic-loops on this board (StoreProhibited during model init). Halt instead of rebooting so
+# one serial capture gets the whole backtrace rather than a tail cut short by each auto-reboot.
+CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT=y

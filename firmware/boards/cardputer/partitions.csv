@@ -1,0 +1,9 @@
+# Name,   Type, SubType,  Offset,   Size,
+nvs,      data, nvs,      0x9000,   0x6000,
+phy_init, data, phy,      0xf000,   0x1000,
+# 1 MB is roomy for a 310 KB app, and keeping the offset round leaves the whole rest to the data.
+factory,  app,  factory,  0x10000,  0x100000,
+# tvoca.bin is 4,834,768 bytes and phonemizer_zh.bin just under 1 MB. The test vector partition the
+# Waveshare table carries does not fit here and is not needed: main.c runs without it (have_test=0).
+model,    data, ,         0x110000, 0x4A0000,
+phonemizer,data, ,        0x5B0000, 0x100000,
