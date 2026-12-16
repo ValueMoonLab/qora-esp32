@@ -59,3 +59,5 @@ Technical details, including how to export the model yourself, are in [AGENTS.md
 
 Apache-2.0, see [LICENSE](LICENSE). `third_party/dizione` is from
 [audio.cpp](https://github.com/0xShug0/audio.cpp) (Apache-2.0). The model comes from tiny-voca (Apache-2.0).
+ See [PROVENANCE.md](PROVENANCE.md) for what this port changed against upstream,
+how each claim was measured, and the Mandarin weights that are **not** yet cleared.
