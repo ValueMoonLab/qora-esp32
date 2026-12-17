@@ -1,0 +1,34 @@
+qora-esp32
+Copyright 2026 ValueMoonLab
+
+This product includes or derives from third-party works:
+
+- tiny-voca-esp32s3 (https://github.com/ngxson/tiny-voca-esp32s3),
+  Copyright the authors, Apache-2.0 — the port this repository forks (upstream
+  commit 272c24d; see PROVENANCE.md).
+- tiny-voca (https://github.com/n4ze3m/tiny-voca), Copyright Muhammed Nazeem,
+  Apache-2.0 — the model architecture; its English dataset (CC BY 4.0) is not
+  included here.
+- dizione, vendored unchanged from audio.cpp
+  (https://github.com/0xShug0/audio.cpp), Apache-2.0 — third_party/dizione.
+- pypinyin (https://github.com/mozillazg/python-pinyin), MIT, together with its
+  data projects pinyin-data (Unihan-derived, Unicode license terms) and
+  phrase-pinyin-data (MIT) — used at build time to generate the Chinese
+  pronunciation tables; those tables embed a small factual subset of the MIT
+  phrase dictionary.
+- jieba (https://github.com/fxsjy/jieba), MIT — its default dictionary
+  supplied the word-frequency list sliced into the segmentation table.
+- Qwen3-TTS (https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base),
+  Copyright Alibaba Group, Apache-2.0 — the generator of the synthetic
+  Mandarin training audio; not included, not needed for inference.
+- lyonlu13/wav2vec2-large-zh-singing-phoneme-ctc
+  (https://huggingface.co/lyonlu13/wav2vec2-large-zh-singing-phoneme-ctc),
+  an offline forced-alignment annotation tool; its declared upstream layers
+  (jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn and
+  facebook/wav2vec2-large-xlsr-53) are Apache-2.0. Not included, never shipped
+  on device.
+
+The Mandarin model weights are original work of ValueMoonLab, trained from
+scratch on data generated with the tools listed above. See PROVENANCE.md for
+the full verified chain and https://github.com/ValueMoonLab/qora-voca-zh for
+the training repository (Apache-2.0, dataset and model cards included).

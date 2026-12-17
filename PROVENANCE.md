@@ -49,11 +49,28 @@ Every claim above was measured, not estimated:
 | Chinese reaches the synthesizer | `你好。` → `9 phonemes, 53 frames, 0.57 s audio`, no crash |
 | front end correctness | 99.97 % phoneme agreement with the Python gold over a 10,696-sentence corpus (`tools/zh_accept.py`) |
 
-## Model weights — **open question, do not treat as cleared**
+## Model weights — cleared (provenance audit, 2026-12-17)
 
-The English base model comes from [tiny-voca](https://github.com/n4ze3m/tiny-voca),
-declared Apache-2.0 by its authors. **The Mandarin voice weights referenced by
-`PORTING-ZH.md` are not published in this repository, and their training-data and teacher
-provenance has not yet been documented and verified.** Until that is done, code in this
-repository is Apache-2.0 but no claim is made that the Chinese weights are free for
-redistribution or commercial use. Track it in `PORTING-ZH.md`.
+Every link in the chain was checked against its authoritative source on 2026-12-17 (license
+fields read from the upstream repos and model cards directly, not from secondary sources):
+
+| link | what it is | license (verified) | role here | shipped in this repo |
+| --- | --- | --- | --- | --- |
+| [ngxson/tiny-voca-esp32s3](https://github.com/ngxson/tiny-voca-esp32s3) @`272c24d` | the port this repo forks | Apache-2.0 | firmware/engine base | code, attributed above |
+| [n4ze3m/tiny-voca](https://github.com/n4ze3m/tiny-voca) | the model family | Apache-2.0 code **and weights**; its English dataset CC BY 4.0 | architecture | no weights, no dataset |
+| [ValueMoonLab/qora-voca-zh](https://github.com/ValueMoonLab/qora-voca-zh) | the Mandarin model, trained **from scratch** (no pretrained weights are ever loaded) | Apache-2.0 + NOTICE; public releases carry the checkpoint | produces `tvoca.bin` | no weights here; they live there |
+| [Qwen3-TTS 1.7B-Base / VoiceDesign](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | teacher that **generated all training audio** (25.25 h, synthetic, three text-designed voices — no real person cloned; corpus is original template sentences + public-domain poetry). Audio was produced locally from the open Apache-2.0 weights, not through any hosted demo, so no demo-only terms are in play; Apache-2.0 places no restrictions on model output | Apache-2.0 (HF model card) | training data only | not included, not needed |
+| [lyonlu13/wav2vec2-large-zh-singing-phoneme-ctc](https://huggingface.co/lyonlu13/wav2vec2-large-zh-singing-phoneme-ctc) | **offline annotation tool** (forced alignment). Its declared upstream layers are both Apache-2.0: [jonatasgrosman/…-chinese-zh-cn](https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn) and [facebook/wav2vec2-large-xlsr-53](https://huggingface.co/facebook/wav2vec2-large-xlsr-53) | leaf card states no license; bases Apache-2.0 | labels our own synthetic audio; never on-device | not included, not needed for inference |
+| [pypinyin](https://github.com/mozillazg/python-pinyin) (+ [phrase-pinyin-data](https://github.com/mozillazg/phrase-pinyin-data), [pinyin-data](https://github.com/mozillazg/pinyin-data)) | pronunciation dictionaries behind the zh front end | MIT (pypinyin bundles the default `pinyin.txt`-lineage phrase set; CC-CEDICT-derived data only enters through the optional `pypinyin_dict` add-on, which `tools/build_zh_front.py` does not import — it uses the default `pinyin_dict`/`phrases_dict` only) | generates the `zh.words`/`zh.chars` tables at build time | tables are build artifacts, not committed |
+| [jieba](https://github.com/fxsjy/jieba) | word-frequency list sliced into the `zh.seg` table | MIT (including its `dict.txt`) | `tools/build_zh_front.py` `SEG_DICT`, top-frequency slice | table is a build artifact, not committed |
+| dizione via [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp) | English phonemizer, vendored unchanged | Apache-2.0 | `third_party/dizione` (its own LICENSE retained) | source, attributed |
+
+The full training-data documentation (corpus composition, QC gates, voice designs, seeds,
+reproduction commands) is in `qora-voca-zh`: `docs/dataset-card.md` and `docs/model-card.md`.
+
+**Verdict.** The Mandarin weights are original work of ValueMoonLab, Apache-2.0, and free to
+redistribute. Anyone redistributing the built containers (`tvoca.bin`, the phonemizer table)
+must ship this repo's `NOTICE` (attribution for the MIT dictionaries and the Apache chain) and
+keep `LICENSE` + `NOTICE` intact per Apache-2.0 §4. The aligner weights themselves stay in the
+offline annotation environment and are never bundled.
+
