@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Exact memory model of the deployed engine, from the real container and the real allocation sites.
 
-resident after init : tv_kernels_s3.c:73/77/78 (scale/raw_pre/pre) + tv.c:98 (bias) + tv.c:144 (softmax LUT)
+resident after init : tv.c:98 (bias, flash-aliased except project) + tv.c:144 (one shared softmax LUT)
+per-block scratch   : the scale/raw_pre/pre copies used to be heap-resident per linear
+                      (105,856 B, tv_kernels_s3.c old:73/77/78); since the no-PSRAM commit
+                      mm_run derives them from the flash-mapped arrays into 16-element stack
+                      temporaries per block, so they are NOT resident any more.
 fixed tile buffers  : tv.c:398-408  (vacc h qkv y ln2 i8 g8 acc), driven by TV_TILE
 per position        : tv.c:394-396 + 403-404 (q8 kh vt cos_t sin_t) span the whole utterance
 """
@@ -59,12 +63,16 @@ tot["lut"] = max(lut_each) if lut_each else 0
 nproj = sum(1 for k in E if k.endswith(".project.wq"))
 tot["bias"] = nproj * C * 4
 
-resident = sum(tot.values())
+# scale/raw_pre/pre are derived per block on the mm_run stack since the no-PSRAM commit, so the
+# resident figure is bias + lut only. The pre-cut total is kept as a line for the diff story.
+resident = tot["bias"] + tot["lut"]
+resident_old = sum(tot.values())
 print("linear layers: %d" % nl)
 for k in ("scale", "raw_pre", "pre", "bias", "lut"):
     print("  %-6s %8d B" % (k, tot[k]))
 print("  softmax LUT: 11 separate tables %d B -> 1 shared %d B (saved %d B)" % (lut_all, tot["lut"], lut_all - tot["lut"]))
 print("  %-6s %8d B  resident, reproducible from flash data" % ("TOTAL", resident))
+print("  (pre-cut resident %d B; scale+raw_pre+pre = %d B moved to mm_run stack)" % (resident_old, resident_old - resident))
 
 def fixed(T):
     return 2 * T * HD * 4 + T * FF * 4 + T * 3 * C * 4 + T * C * 4 + (T + 6) * C * 4 + 2 * T * FF + T * FF * 4
@@ -77,15 +85,46 @@ pps = C + H * HD + H * HD + 2 * (HD // 2) * 4
 print("\nper position: %d B  (%.1f pos/s -> %.1f KB per second of audio)" %
       (pps, SR / HOP, pps * SR / HOP / 1024))
 
-avail = 244616
-print("\nbudget against %d B internal RAM (no PSRAM):" % avail)
+# The vocoder phase runs after the attention scratch is freed, but it materializes the whole
+# utterance's harmonic/noise source parameters before streaming samples: q int8 192 + harm 98*4 +
+# nz 36*4 + f0 4 + acc 98*4 + voiced 1 ~= 1125 B per frame (the constant main.c uses), plus the
+# resident tables. So it is often the binding ceiling, not the 768 B/frame transformer scratch.
+vps = 1125
+
+# arena v2: the gate is phase-aware (firmware/main/tv_budget.h, shared with main.c / zhsay /
+# arenatest). The arena is carved at boot (176 KB); its DRAINED largest run on the cardputer is
+# 180,176 B (i2s_player_drain() at say_piece entry returns the previous piece's stream chunks
+# before the budget is computed). The ~22 KB resident tables use libc malloc inside tv.c and stay
+# in the general heap, OUTSIDE the arena, so they do not enter these envelopes. Each phase reserves
+# only its own live set plus SLOP for the <= 2 in-flight player chunks.
+RUN = 180176
+SLOP = 24576          # 2 in-flight 9,664 B player stream chunks + alignment/headroom
+FRAME_RAM = 2304      # stack phase per frame (frames+ph+scratch, peak.c)
+TOKEN_RAM = 5150      # predict phase per token (x freed early, peak.c slope)
+VOC_FIXED = 75320     # branch x2 61,560 + out block 4,096 + filling chunk 9,664
+VOC_RAM = 1893        # vocoder phase per frame (ph 768 + voc arrays ~1125)
+
+def tile_bytes(tile):
+    return 684544 if tile >= 64 else 174592 if tile >= 16 else 89600 if tile >= 8 else 47104
+
+def budget_frames(run, tile):
+    f1 = (run - tile_bytes(tile) - SLOP) // FRAME_RAM
+    f2 = (run - VOC_FIXED - SLOP) // VOC_RAM
+    return max(0, min(f1, f2))
+
+def budget_tokens(run):
+    return max(0, (run - SLOP) // TOKEN_RAM)
+
+print("\narena v2 phase-aware gate (tv_budget.h), drained arena run %d B:" % RUN)
 for T in (64, 16, 8, 4):
-    # Everything lives at once: resident tables + the fixed tile buffers + the per-position arrays
-    # (q8/kh/vt/cos/sin) that span the whole utterance.
-    spare = avail - resident - fixed(T)
-    print("  tile(%2d): resident %6d + tile %6d = %6d -> %7d spare -> utterance %.2f s %s" %
-          (T, resident, fixed(T), resident + fixed(T), spare,
-           max(spare, 0) / pps * HOP / SR, "" if spare >= 0 else "  ** DOES NOT FIT **"))
+    fb = budget_frames(RUN, T)
+    print("  tile(%2d): tile %6d B -> frame budget %3d (%.2f s), token cap %d" %
+          (T, tile_bytes(T), fb, fb * HOP / SR, budget_tokens(RUN)))
+worst = max(tile_bytes(4) + 36 * FRAME_RAM, VOC_FIXED + 36 * VOC_RAM) + SLOP
+print("  zero-drop axiom: worst single char (36 frames) needs %d B <= %d B -> %s" %
+      (worst, RUN, "FITS" if worst <= RUN else "DROPS"))
+print("  measured collapse (old gate, tail in flight): runs 180176/139360/129664/114240 -> budgets %s" %
+      [max(0, (r - VOC_FIXED - SLOP) // VOC_RAM) for r in (180176, 139360, 129664, 114240)])
 
 print("\nvocoder-side entries:")
 for n, e in sorted(E.items()):

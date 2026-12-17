@@ -346,3 +346,155 @@ golden (Python)      −9.3 dB          −10.9 dB      +1.5 dB          −0.9 
 （合计 105,856 B）。砍掉后 resident ≈ 22 KB，tile=8 能支持约 1.8 s、tile=4 约 2.8 s。
 代价是热循环里 `scale` 要用 `in_scale * ws[n]` 现算、preload 要现打包，需在真板上量 RTF 是否还够。
 
+## 无 PSRAM 续：第三刀落地 + 生命周期释放 + 中文切句，整段普通话收敛
+
+**第三刀已落地**：`firmware/main/tv_kernels_s3.c` 每个 linear 不再留 heap 副本——
+`scale16` 在 `mm_run` 栈上现算 `in_scale * ws[n]`，preload 每次现打包进 `raw_pre[64]`。
+`tools/mem_model.py` 口径的常驻从此只剩 **22,121 B**（bias 8,448 + 共享 softmax LUT 13,673），
+上一节预告的 105,856 B 全部搬进了热循环栈。
+
+**再省内存靠生命周期，不靠压缩**（`engine/tv.c` `tv_synthesize`，纯 lifetime 编辑，零计算改动）：
+encoder 跑完即放 `x`（结果已在 `hidden`）、frames 填完即放 `hidden`、prosody 循环后放 `vowel`
+（`tv_vocode` 的 voiced 自己从 pros 推）、acoustic 跑完放 `frames`（`ac_in` 是它的别名；
+`ph`/`pros` 是 vocoder 的输入，不能放）。`engine/host/peak.c` 实测：vocoder 段峰值
+**2,674 → 1,905 B/frame**，duration 段省 768 B/token（x），decode 栈仍是 **2,304 B/frame**
+（frames+ph+scratch，再降只能上滑窗 project）；拟合斜率 2,674 → 2,269（≈2,304，
+拟合混进了一个 duration 主导的平样本）。基线逐字节不变：tvhost md5 仍
+`11f6cb408bdec346047a1bda1f4dd022`。
+
+**cardputer 的真实预算**（`firmware/main/main.c`，TV_TILE=4）：244,616 B 内 RAM 预算
+− 22,121 B 常驻 = 222,495 B 最大块口径；tile 查表 64→684,544 / 16→174,592 / 8→89,600 /
+4→47,104 B。decode 上限 `(222495−47104)/2304 = 76 帧`，duration 上限
+`(222495−47104)/5150 = 34 token`，两道闸都要过：`frame_budget()` 用 FRAME_RAM=2304，
+`say_piece()` 加 TOKEN_RAM=5150 的第二道闸。旧的 624/1125/89600/65600 常数全部作废。
+
+**真正卡住长中文的是切句，不是内存**：`sentences.c` 原是纯 ASCII 规则 port，只在
+`.!…?` + 空格 + 大写/数字处切句、`,;:` + 空格处切子句；全角 `，。！？` 的整段中文
+回来只有一个 part，TV_TOO_LONG → 切分 → 重试的回退链对中文永远不触发。现在 `。！？`
+切句、`，、；：` 切子句，**全角标点后不需要空格**，先跳过 `」』》）` 等收尾引号；
+ASCII 规则逐字节不动（英文基线 3 个句切点 / 2 个子句切点，即 4 / 3 个 part，不变）。
+子句还太长就用新增的 `tv_split_hard()` 按 UTF-8 码点边界对半硬切（内 50% 优先落在
+逗号顿号后），`say_piece()` 递归 depth≤6、总块数≤64，seed+101*i 照旧。中文
+~3.4 token/字、~5.9 帧/token，76 帧 ≈ 3-4 字/块：整段靠递归收敛，不再丢块。
+
+**烧录前验收工具 `engine/host/zhsay.c`**：编译进同一份 `sentences.c`，用同一套预算常数
+（模拟 222,495 B 块 → 76 帧 / 34 token）把整段文本切块合成、拼成一个 WAV。实测 48 字
+段落 → 3 句 → **17 块全部 ≤76 帧，11.26 s 音频，failures: none**；`zhsay --selftest`
+是切句回归表（英文基线 + 全角/引号/硬切/收尾共 18 项全 ok）。三条验收（tvhost md5、
+peak 斜率、zhsay 整段）全过。
+
+## 无 PSRAM 续二：引擎专用内 RAM arena，碎片清零（cardputer 实测驱动）
+
+**实测 ground truth（COM6，同一固件）**：say 时刻 `heap_caps_get_free_size(INTERNAL)`
+恒在 **188,376..213,472 B**，但 `get_largest_free_block(INTERNAL)` 随分配历史在
+**81,920 / 92,160 / 124,928 / 155,648 / 196,608 B** 之间跳。总自由量不掉、最大块掉 →
+**纯碎片**：board/USB/I2S/stream 的小而长命分配把洞钉死在引擎每块 ~100 KB 分配序列
+需要的区域里。后果：`frame_budget() = (largest−47104)/2304` 跌到 **15 帧**，一个汉字
+要 27-32 帧，7 字句被丢 4 字（"气真错" + cap-64）。不可用。
+
+**为什么通用堆交错对引擎是致命的**：引擎每块的分配序列是「14 个 scratch（含 24 KB vt）
+→ 全放 → 下一栈再来」，中间夹着 `dur`（N·4 B）、`vowel`（T B）、`pros`（T·12 B）这种
+活得比 scratch 周期长的小块。通用 first-fit 堆里，这些小块落在scratch 周期挖出的低地址
+洞里，把洞钉成两半；下一轮 24 KB 的 vt 找不到连续 run——总自由量够也白搭。arena 内部
+若用纯 first-fit 会**复现同样的病**（arenatest 第一版就在 T=44 上实测复现了）。
+
+**设计（`firmware/main/tv_arena.c/h`，<150 行）**：boot 时、模型加载（第一次 tv_alloc）
+之前，`heap_caps_malloc` 一次性拿 **176 KB（180,224 B）** INTERNAL|8BIT 连续块；
+边界标签自由链（tag bit0=free，footer 支持向后合并），free 即合并。两条防碎片规矩：
+① **大块（≥1 KB）从低地址 first-fit，小块（<1 KB）从高地址 carve**——dur/vowel/pros
+聚在顶端，永不钉裂低地址大洞；② payload **16 字节对齐**（S3 PIE 的 128-bit 向量加载
+硬性要求，8 会 fault；比工单要求的 8 更强）。alloc/free 的两指针更新进临界区
+（I2S player 任务会在 core 0 并发 free 流块）。init 拿不到 176 KB 时退而取
+largest−32768（仍 ≥96 KB 才要），否则打印 `arena off`，行为退回今天的全部
+largest-free-block 闸。`tv_alloc` 先走 arena（**+64 保留内核越读 slack**），NULL 再落
+回原 `heap_caps_aligned_alloc(16, n+64, SPIRAM|8BIT→8BIT)`；`tv_free` 按 owns 路由。
+arena 只在**无 PSRAM** 板启用（有 PSRAM 时引擎优先 SPIRAM，arena 白占内 RAM）。
+
+**新预算口径**：`frame_budget()` 与 `tokens_fit` 在 arena ready 时改用
+`tv_arena_largest_run()`，否则仍 `heap_caps_get_largest_free_block(INTERNAL)`。
+arena 里只有引擎分配在动、且全在预算自己的包络内 → **每行打印同一个数，不再跳**。
+
+| 项 | 值 |
+|---|---|
+| arena | 176 KB = 180,224 B，最大 run 180,192 B（−32 块头尾） |
+| decode 上限 | (180,192 − 47,104 tile) / 2,304 = **57 帧**（旧碎片下 15 帧） |
+| duration 闸 | (180,192 − 47,104) / 5,150 = **25 token** |
+| 单字最坏 | 32 帧 ≤ 57 → **单字永远装得下**，切句递归不再丢字 |
+
+工单原表按「176 − 22 常驻 − 47 tile ≈ 107 KB → ~46 帧」估；**实测口径更正**：那 22 KB
+常驻（共享 softmax LUT 13,673 + project bias 8,448）在 `tv.c` 里走 **libc malloc**，
+tv.c 冻结不能改，所以它们留在通用堆、**不进 arena**；arena 装的是每块 scratch + i2s
+流块。预算基准因此是 ~180 KB 整 run → 57 帧，比 46 帧估计更宽裕。
+
+**FIX-D（`engine/tv.c` 仅 NULL 审计）**：13 处 xmalloc 全部补 NULL 检查；
+`scratch_alloc`/`stack_forward`/`predict_durations` 改返回 int，OOM 沿 voc<0 同款
+「全放 + 返回 −1」传播；debug 视图 OOM 静默跳过。成功路径零改动。
+
+**验收（host，`engine/host/arenatest.c`）**：真 arena selftest OK；脚本化复现
+tv_synthesize 块序列（T=44/N=20 全装下零 false-NULL；T=44/N=40 的 predict 相 ~208 KB、
+T=64/N=40 的 acoustic 峰 ~209 KB 超 arena → NULL 必须诚实、unwind 必须全合并）+
+200 次固定种子随机 alloc/free；每步用独立段表模型重算 largest_run/free_total、
+影子 byte-owner 图查重叠 → **ALL PASS**。tvhost md5 仍
+`11f6cb408bdec346047a1bda1f4dd022`；zhsay 整段仍 **24 chunks, failures: none**，
+`zh_long.wav` md5 `40895c85ff48673fe12c69843291f0c0` 与改前逐字节相同。
+
+## arena v2 — phase-aware gate（按相位记账的预算，长段落零丢字）
+
+**矛盾（实测）**：arena 不强制 LIFO。第 k 段的音频尾巴（player 队列里的 9,600 B 流块，
+由 player 任务异步 `tv_free`）在第 k+1 段算预算、做分配时还活着，largest run 逐段塌缩：
+180,176 → 139,360 → 129,664 → 114,240 B，预算 42 → 20 → 15 → 7 帧，随后单字也
+TOO_LONG → 丢字。而「进门一次预留全部相位」同样不成立：predict 相 ~5,150 B/token
+在任何帧数组存在之前运行，若按三相总和预留，(run−104K)/5150 ≈ 14 token ≈ 4 字/段，
+长段落被切得过碎。
+
+**排水点**：`i2s_player_drain()`（`firmware/drivers/i2s_player.c`）在 `say_piece` 入口
+调用一次（仅 `!psram` 路径；waveshare 预算来自 PSRAM，保持旧的重叠行为）。它等的是
+「player 已把最后一块还给 arena」，不是「队列空」：`live` 计数在 `xQueueSend` 之前 +1、
+player `tv_free` 之后 −1（portMUX 临界区），drain 轮询 live==0。只查
+`i2s_player_pending()` 会漏掉已出队、未释放的那块。TTS 里让上一句尾巴播完再开下一句
+本来就是正确行为。排水后 run 恒为 180,176 B，预算行不再逐段缩水。
+
+**两条包络（`firmware/main/tv_budget.h`，main.c / zhsay / arenatest / mem_model.py 共用一份模型）**：
+
+- predict 闸（say 入口）：`n·5150 + 24576 ≤ run`（此时只有 ≤2 个在途流块与之竞争）；
+- 帧闸（predict 之后，用真实预测时长 T）：`max(47104 + T·2304, 75320 + T·1893) + 24576 ≤ run`。
+  47,104 = TV_TILE=4 的 tile scratch（vocoder 前已释放）；75,320 = branch×2 61,560
+  + out 4,096 + 正在填的流块 9,664；24,576 = 2×9,664 在途流块 + 余量
+  （stream_flush 的 backpressure 保证 ≤2 在途）。
+
+排水后的 180,176 B run 上预算恒定：**42 帧 / 30 token**。T 超帧闸时 `tv.c` 在 predict
+之后按真实 T 返回诚实的 `TV_TOO_LONG`（tv.c:797），main.c 切句递归；引擎块永不 abort、
+永不落回通用堆（`tv_kernels_s3.c` 的 `ARENA MISS` 打印是闸漏的绊线，正常路径不可达）。
+
+**单字为何永远装得下（零丢字公理）**：单字 ≤36 帧、≤8 token：
+帧闸 max(47,104+82,944, 75,320+68,148)+24,576 = 168,044 ≤ 180,176；
+predict 闸 8·5150+24,576 = 65,776 ≤ 180,176。两闸在健康（已排水）arena 上对单字恒过，
+切分递归的叶子永远能发声。
+
+**切分护栏改为纯失控护栏（arena v2 收尾）**：42 帧预算下整段普通话要 ~56 块，旧的固定
+「64 块上限 + 深度 6」成了内容限制，host 复现把段落尾巴丢掉（32 块后 cap）。现在块数
+上限 = `2·strlen(text)+16`（`tv_split_piece_cap`：每次切分都是对文本的划分，叶子 ≥1 码点，
+内部节点 ≤ 叶子−1，故总调用 ≤2·码点数 ≤2·字节数，上限对合法切分永不可达）；深度上限
+`TV_SPLIT_DEPTH_CAP` 16（对分 ceil(log2 c)+1 层即到单码点，2 KB say 缓冲 ≤2046 码点
+→ ≤12 层；`tv_split_hard` 本就拒绝单码点，递归自行收敛）。PSRAM 板 ~1400 帧预算下
+两个护栏对任何 2 KB 输入都不可达，行为与之前完全一致。
+
+**验收（host，全部真实运行）**：`arenatest_v2` 复现塌缩（无排水 180,176→131,200，
+预算 42→16 <26 即丢字），并证明排水后 36 种单字帧数 + 40 段段落 run 恒 180,176、
+零 false-NULL、≤2 在途；`split_guards` 对 ≤2046 码点逐一遍历证明两护栏不可达。
+`zhsay_v2` 整段 **56 chunks, failures: none**（71 字逐字覆盖核对相同）；122 字无标点
+压力句 **97 chunks, depth 7, failures: none**（旧两护栏都会丢）；tvhost md5 仍
+`11f6cb408bdec346047a1bda1f4dd022`。
+
+
+**真板验收（cardputer COM6，arena v2 定稿 2026-12-17 23:51 固件）**：
+6 句 78 字一次性输入，62 块全部出声，逐字核对 **TOTAL LOST 0**；预算行全程恒
+`arena (180176 B largest run, free ~33 K): 42 frames`，无一帧看运气。零丢字公理
+的实测修正：**最坏单字是 42 帧**（《稻香》行的 享39 / 香42 / 》42），不是 36——
+预算 42 恰好压线，于是 42 帧边界块上出现 3 次 `ARENA MISS 9600 B`（filling chunk
+比模型晚半步），全部由 tv_alloc 的通用堆 fallback 兜住，字一个没丢、音没断。
+这验证了「MISS 可活、丢字不可活」的取舍方向。剩余参数空间：`tv_arena_init` 的
+want 从 176 K 提到 192 K（开机 largest ~213 K 装得下）可把预算抬到 ~51 帧、
+MISS 归零，代价是通用堆只剩 ~11 K，需重验 phonemize 瞬态——留给下一刀。
+合成速度实测 **RTF ≈ 3.8**（0.35 s 音频的块 done after 1.34 s），块间听感仍有
+~1 s 静默（drain+predict+stack 串行），根治方案（块间流水线重叠）另立工单。

@@ -426,14 +426,16 @@ void tv_set_deringer(float depth, float fc_hz, float start_db, float end_db) {
 int tv_vocoder_stream(const float *h, const float *n, const float *f0, const float *noise, uint64_t seed, int T,
                       tv_audio_fn sink, void *user) {
     const int S = T * TV_HOP;
-    branch *hb = malloc(sizeof(branch)), *nb = malloc(sizeof(branch));
-    float *out = malloc(VOC_BLOCK * sizeof(float));
+    branch *hb = tv_alloc(sizeof(branch)), *nb = tv_alloc(sizeof(branch));
+    float *out = tv_alloc(VOC_BLOCK * sizeof(float));
     // The last allocations of a sentence, on the chip with no PSRAM. Report instead of writing
     // through a NULL pointer (the old behaviour was a StoreProhibited panic mid-utterance).
+    // tv_alloc (not libc malloc): the no-PSRAM board routes the engine through the arena; the
+    // general heap left after the arena carve cannot serve a contiguous 30 KB block any more.
     if (!hb || !nb || !out) {
         fprintf(stderr, "tv: vocoder out of memory (branch %u x2 + block %u B)\n",
                 (unsigned)sizeof(branch), (unsigned)(VOC_BLOCK * sizeof(float)));
-        free(hb); free(nb); free(out);
+        tv_free(hb); tv_free(nb); tv_free(out);
         return -1;
     }
     sources src = {h, n, T, {f0, T, 0, 0, 0, 0}, noise, 0x9E3779B97F4A7C15ULL ^ (seed << 1 | 1), 0};
@@ -488,7 +490,7 @@ int tv_vocoder_stream(const float *h, const float *n, const float *f0, const flo
         sink(user, out, k);
         emitted += k;
     }
-    free(hb); free(nb); free(out);
+    tv_free(hb); tv_free(nb); tv_free(out);
     return 0;
 }
 

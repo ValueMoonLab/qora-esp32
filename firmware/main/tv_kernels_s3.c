@@ -5,6 +5,7 @@
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "tv_arena.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -16,6 +17,17 @@ void qacc_mm_s8(const int8_t *x, const int8_t *wblk, const uint8_t *raw_in, uint
 uint64_t tv_time_us(void) { return (uint64_t)esp_timer_get_time(); }
 
 void *tv_alloc(size_t n) {
+    // Dedicated internal-RAM arena first (no-PSRAM boards): one contiguous block kills the
+    // fragmentation that swung the largest free block. +64 keeps the kernels' over-read slack.
+    // The phase-aware gate (tv_budget.h) plus the say_piece drain must make a miss impossible
+    // for engine blocks; if one ever happens it is a gate bug, so say so loudly before the
+    // last-resort general-heap fallback (which cannot serve a contiguous tile anyway).
+    if (tv_arena_ready()) {
+        void *p = tv_arena_alloc(n + 64);
+        if (p) return p;
+        printf("tv: ARENA MISS %u B (run %u, free %u) - gate leak, falling back\n",
+               (unsigned)n, (unsigned)tv_arena_largest_run(), (unsigned)tv_arena_free_total());
+    }
     void *p = heap_caps_aligned_alloc(16, n + 64, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!p) p = heap_caps_aligned_alloc(16, n + 64, MALLOC_CAP_8BIT);
     if (!p) {
@@ -29,7 +41,10 @@ void *tv_alloc(size_t n) {
     return p;
 }
 
-void tv_free(void *p) { heap_caps_free(p); }
+void tv_free(void *p) {
+    if (tv_arena_owns(p)) tv_arena_free(p);
+    else heap_caps_free(p);
+}
 
 // ---------------------------------------------------------------- QACC raw layout
 static void pack_qacc(const int32_t *v, uint8_t *raw) {      // 16 values (20-bit) -> 64 bytes

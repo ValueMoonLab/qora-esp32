@@ -14,6 +14,9 @@
 #include "freertos/task.h"
 #include "tv.h"
 #include "tv_kernels.h"
+#include "tv_arena.h"
+#include "tv_budget.h"
+#include "i2s_player.h"
 #include "board.h"
 #include "phonemize.h"
 #include "sentences.h"
@@ -151,6 +154,11 @@ static void run_syn(char *line) {
     printf("DONE\n");
 }
 
+// The phase envelopes (TV_TILE_BYTES, TV_FRAME_RAM, TV_TOKEN_RAM, TV_VOC_FIXED, TV_VOC_RAM,
+// TV_STREAM_SLOP) and the gates derived from them live in tv_budget.h, shared with the host
+// models (engine/host/zhsay.c, engine/host/arenatest.c). They are measured, not estimated:
+// engine/host/peak.c over the real allocation sequence of tv_synthesize.
+
 // Frames that fit in the free PSRAM: ~2.7 KB per frame at the peak (tiled stacks, streaming
 // vocoder) plus ~0.7 MB of fixed tile and vocoder buffers; the largest single buffer is
 // T x 768 bytes. The model itself handles at most 3000 frames.
@@ -158,10 +166,18 @@ static int frame_budget(void) {
     if (!heap_caps_get_free_size(MALLOC_CAP_SPIRAM)) {
         // No PSRAM: the budget is whatever the largest internal block can hold for the two
         // phases, and the model must already be loaded for this to be measured honestly.
-        long blk = (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-        long t = (blk - 89600) / 624, v = (blk - 65600) / 1125;
-        long f = t < v ? t : v;
-        printf("frame budget from internal RAM (%u B largest block): %ld frames\n", (unsigned)blk, f);
+        // With the arena up, engine scratch lives in one contiguous block, so its largest free
+        // run is stable call to call (general-heap fragmentation no longer touches the budget).
+        long blk = tv_arena_ready() ? (long)tv_arena_largest_run()
+                                    : (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        // Two envelopes must fit: the stack phase (tile + per-frame arrays) and the vocoder
+        // phase (fixed branch/block/chunk + per-frame ph and voc arrays), each plus the
+        // in-flight stream-chunk slop. Take the tighter (tv_budget.h, the shared model).
+        long f = tv_budget_frames(blk);
+        printf("frame budget from %s (%u B largest %s, free %u): %ld frames\n",
+               tv_arena_ready() ? "arena" : "internal RAM", (unsigned)blk,
+               tv_arena_ready() ? "run" : "block",
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), f);
         return f > 0 ? (int)f : 0;
     }
     long total = (long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) - 1200 * 1024;
@@ -184,6 +200,11 @@ typedef struct {
 
 static void stream_flush(stream_state *st) {
     if (!st->fill) return;
+    // Backpressure: every queued chunk stays a live 9.6 KB arena block until the player task
+    // drains it, and the queue is 8 deep — measured on the cardputer, the arena fragments
+    // mid-sentence (9,664 B fails with >20 KB free) and the speaker starves anyway. Keep at
+    // most one chunk in flight; synthesis of the next one then overlaps its playback.
+    while (i2s_player_pending() > 0) vTaskDelay(pdMS_TO_TICKS(20));
     board_play(st->chunk, st->fill);                 // the player frees it
     st->chunk = NULL;
     st->fill = 0;
@@ -244,9 +265,19 @@ static void mmbench(void) {
     heap_caps_free(w_ps);
 }
 
-// One piece of text: phonemize, synthesize, queue for playback. Splits at clauses when too long.
+static int say_pieces, say_piece_cap;   // pieces produced by one say(); runaway guard (tv_budget.h)
+
+// One piece of text: phonemize, synthesize, queue for playback. Splits at clauses when too long,
+// then hard-splits at CJK codepoint boundaries until every chunk fits the frame/token budget.
 static int say_piece(char *text, int voice, unsigned seed, int depth) {
     static int32_t ids[512], stress[512];
+    if (++say_pieces > say_piece_cap) { printf("  too many pieces (cap %d): %s\n", say_piece_cap, text); return -1; }
+    // arena v2: the previous piece's audio tail (player-owned stream chunks) must be freed
+    // before this piece's budget is computed, or its largest run collapses mid-paragraph
+    // (measured 180176 -> 139360 -> 129664 -> 114240 B, budget 42 -> 20 -> 15 -> 7 frames).
+    // Waiting for the audible tail to finish before the next sentence is correct TTS anyway.
+    // PSRAM boards keep the old overlap: their budget comes from PSRAM, not the arena.
+    if (!heap_caps_get_free_size(MALLOC_CAP_SPIRAM)) i2s_player_drain();
     int n = tvp_phonemize(text, ids, stress, 512);
     if (n == -2 || n > 0) {
         stream_state st = {0};
@@ -254,10 +285,19 @@ static int say_piece(char *text, int voice, unsigned seed, int depth) {
         tv_profile_reset();
         int budget = frame_budget();
         if (budget <= 0) { printf("  out of memory (frame budget %d): %s\n", budget, text); return -1; }
+        // The predict phase runs before any frame buffer exists but holds ~5150 B/token; on a
+        // PSRAM-less chip it is its own envelope (n*5150 + slop <= run, tv_budget.h), independent
+        // of the frame budget. Only the in-flight stream chunks compete with it at that point.
+        int tokens_fit = 1;
+        if (n > 0 && !heap_caps_get_free_size(MALLOC_CAP_SPIRAM)) {
+            long blk = tv_arena_ready() ? (long)tv_arena_largest_run()
+                                        : (long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+            tokens_fit = tv_budget_token_fit(blk, n);
+        }
         tv_options opt = {.speed = 1.0f, .seed = seed, .max_frames = budget, .on_audio = on_audio, .audio_user = &st};
         tv_result r = {0};
         int64_t t0 = esp_timer_get_time();
-        int rc = n > 0 ? tv_synthesize(&model, ids, stress, n, voice, &opt, &r) : TV_TOO_LONG;
+        int rc = (n > 0 && tokens_fit) ? tv_synthesize(&model, ids, stress, n, voice, &opt, &r) : TV_TOO_LONG;
         if (rc == 0) {
             stream_flush(&st);
             double ms = (esp_timer_get_time() - t0) / 1000.0, audio_ms = 1000.0 * r.n_samples / TV_SAMPLE_RATE;
@@ -268,14 +308,34 @@ static int say_piece(char *text, int voice, unsigned seed, int depth) {
             return 0;
         }
         if (rc != TV_TOO_LONG) { printf("  synthesis failed (%d): %s\n", rc, text); return -1; }
+        printf("  TOO_LONG via %s: free %u largest %u\n", tokens_fit ? "frames" : "tokens",
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        if (depth >= TV_SPLIT_DEPTH_CAP) { printf("  too long for memory (depth cap, %d frames, budget %d): %s\n", r.n_frames, opt.max_frames, text); return -1; }
+        // Split a private copy with slack: CJK splits insert NULs by shifting the tail, and the
+        // parts[] pointers below must not move while we recurse (children copy again on failure).
+        int len = (int)strlen(text);
+        char *copy = malloc((size_t)len + 64);
+        if (!copy) { printf("  out of memory splitting: %s\n", text); return -1; }
+        memcpy(copy, text, (size_t)len + 1);
+        int csize = len + 64, done = 0;
         if (depth == 0) {
             char *parts[32];
-            int k = tv_split_clauses(text, parts, 32);
+            int k = tv_split_clauses(copy, csize, parts, 32);
             if (k > 1) {
                 for (int i = 0; i < k; i++) say_piece(parts[i], voice, seed + 101 * i, 1);
-                return 0;
+                done = 1;
             }
         }
+        if (!done) {
+            char *halves[2];
+            if (tv_split_hard(copy, csize, halves) == 2) {
+                for (int i = 0; i < 2; i++) say_piece(halves[i], voice, seed + 101 * i, depth + 1);
+                done = 1;
+            }
+        }
+        free(copy);
+        if (done) return 0;
         printf("  too long for memory (%d frames, budget %d): %s\n", r.n_frames, opt.max_frames, text);
         return -1;
     }
@@ -304,8 +364,10 @@ static void say(char *line) {
     static char buf[2048];
     snprintf(buf, sizeof buf - 2, "%s", line);
     tv_finish_text(buf);
+    say_pieces = 0;
+    say_piece_cap = tv_split_piece_cap((long)strlen(buf));
     char *parts[64];
-    int k = tv_split_sentences(buf, parts, 64);
+    int k = tv_split_sentences(buf, sizeof buf, parts, 64);
     for (int i = 0; i < k; i++) say_piece(parts[i], voice_id, (unsigned)i, 0);
 }
 
@@ -340,6 +402,15 @@ static void run(void *arg) {
     printf("heap: internal %u (largest block %u), PSRAM %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    // Engine-dedicated internal-RAM arena, before any tv_alloc (i.e. before model load). Only on
+    // PSRAM-less boards: with PSRAM the engine prefers SPIRAM and the arena would waste internal
+    // RAM. If init fails the gates below fall back to the largest-free-block basis (today's code).
+    if (!heap_caps_get_free_size(MALLOC_CAP_SPIRAM)) {
+        if (tv_arena_init(176 * 1024)) {
+            tv_arena_selftest();
+            printf("arena %u B, largest run %u B\n", (unsigned)tv_arena_size(), (unsigned)tv_arena_largest_run());
+        } else printf("arena off\n");
+    }
     const void *mdata = map_partition("model", &msize), *tdata = map_partition("testvec", &tsize);
     const void *pdata = map_partition("phonemizer", &psize);
     printf("mapped: model %u bytes @ %p, phonemizer %u bytes @ %p\n",
@@ -351,7 +422,8 @@ static void run(void *arg) {
     // ~22 KB of resident tables, so the gate is a floor on the largest internal block, not the
     // presence of PSRAM: below it the audio path is refused, above it the load is attempted and
     // tv_model_init's own error is reported if the arithmetic turns out optimistic.
-    unsigned largest_int = (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    unsigned largest_int = tv_arena_ready() ? (unsigned)tv_arena_largest_run()
+                                            : (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     if (!heap_caps_get_free_size(MALLOC_CAP_SPIRAM) && largest_int < 160 * 1024)
         printf("no PSRAM and only %u B largest internal block: model skipped, front end only\n", largest_int);
     else if (tv_model_init(&model, mdata, msize))

@@ -11,6 +11,21 @@ static QueueHandle_t queue;
 static int rate;
 static void (*meter_fn)(float);
 
+// Chunks the player owns but has not freed yet: queued + playing. i2s_player_pending() only
+// counts the queue, and the player pops a chunk long before it frees it, so a drain that polled
+// pending() alone could return while the last 9.6 KB arena block is still live. The counter is
+// incremented by the sender BEFORE xQueueSend (so a concurrent drain can never miss a chunk)
+// and decremented by the player AFTER tv_free. Both updates sit in a critical section: the
+// sender runs on the core-0 run task, the player on its own task.
+static portMUX_TYPE live_mux = portMUX_INITIALIZER_UNLOCKED;
+static int live;
+
+static void live_add(int delta) {
+    portENTER_CRITICAL(&live_mux);
+    live += delta;
+    portEXIT_CRITICAL(&live_mux);
+}
+
 #define PIECE 240               // samples per write: 10 ms at 24 kHz
 #define DMA_PIECES 4            // DMA buffers of PIECE samples: what plays lags the write by this much
 
@@ -52,6 +67,7 @@ static void player(void *arg) {
             i2s_channel_write(tx, c.pcm + at, (size_t)n * 2, &written, portMAX_DELAY);
         }
         tv_free(c.pcm);
+        live_add(-1);
     }
 }
 
@@ -81,11 +97,27 @@ int i2s_player_start(const i2s_player_pins *p) {
 
 void i2s_player_play(int16_t *pcm, int n) {
     chunk c = {pcm, n};
-    if (!queue) { tv_free(pcm); return; }
+    if (!queue || !pcm) { tv_free(pcm); return; }
+    live_add(1);
     xQueueSend(queue, &c, portMAX_DELAY);
 }
 
 int i2s_player_pending(void) { return queue ? (int)uxQueueMessagesWaiting(queue) : 0; }
+
+// Block until every queued chunk has been played AND freed back to the allocator (the arena).
+// Called once at say_piece entry on the PSRAM-less board so the next piece budgets against a
+// drained arena. The DMA may still hold <= 40 ms of the tail after the last write returns; the
+// next piece synthesizes for seconds before its first sample, so nothing audible overlaps.
+void i2s_player_drain(void) {
+    if (!queue) return;
+    for (;;) {
+        portENTER_CRITICAL(&live_mux);
+        int n = live;
+        portEXIT_CRITICAL(&live_mux);
+        if (n == 0) return;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
 
 void i2s_player_beep(int hz, int ms) {
     int n = rate * ms / 1000;

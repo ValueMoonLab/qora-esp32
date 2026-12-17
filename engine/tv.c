@@ -406,7 +406,10 @@ typedef struct {                    // a debug tensor assembled from tiles (debu
 static void dbg_tile(ctx *c, dbg_buf *d, const char *name, int dtype, const void *tile, int row0, int rows, int cols, int T) {
     if (!c->opt->debug) return;
     int es = dtype == TV_I8 ? 1 : 4;
-    if (!d->data) d->data = xmalloc((size_t)T * cols * es);
+    if (!d->data) {
+        d->data = xmalloc((size_t)T * cols * es);
+        if (!d->data) return;                       // OOM: drop the debug view, not the audio
+    }
     memcpy(d->data + (size_t)row0 * cols * es, tile, (size_t)rows * cols * es);
     if (row0 + rows == T) {
         dbg(c, name, dtype, d->data, T, cols);
@@ -428,7 +431,9 @@ typedef struct {
     dbg_buf d_ln1, d_attn, d_dw, d_pre, d_gelu;
 } scratch;
 
-static void scratch_alloc(scratch *s, int T) {
+static void scratch_free(scratch *s);
+
+static int scratch_alloc(scratch *s, int T) {
     memset(s, 0, sizeof *s);
     s->T = T;
     s->nchunks = (T + TV_KCH - 1) / TV_KCH;
@@ -436,7 +441,6 @@ static void scratch_alloc(scratch *s, int T) {
     s->q8 = xmalloc((size_t)T * TV_C);
     s->kh = xmalloc((size_t)TV_HEADS * T * TV_HEAD_DIM);
     s->vt = xmalloc(vsize);
-    memset(s->vt, 0, vsize);                                            // keys past T stay 0
     for (int i = 0; i < 2; i++) s->vacc[i] = xmalloc((size_t)TV_TILE * TV_HEAD_DIM * sizeof(int32_t));
     s->h = xmalloc((size_t)TV_TILE * TV_FF * sizeof(float));
     s->qkv = xmalloc((size_t)TV_TILE * 3 * TV_C * sizeof(float));
@@ -444,10 +448,17 @@ static void scratch_alloc(scratch *s, int T) {
     s->ln2 = xmalloc((size_t)(TV_TILE + 6) * TV_C * sizeof(float));
     s->cos_t = xmalloc((size_t)T * TV_HEAD_DIM / 2 * sizeof(float));
     s->sin_t = xmalloc((size_t)T * TV_HEAD_DIM / 2 * sizeof(float));
-    TV_PROF(TV_P_ROPE, rotary_rows(0, T, s->cos_t, s->sin_t));
     s->i8 = xmalloc((size_t)TV_TILE * TV_FF);
     s->g8 = xmalloc((size_t)TV_TILE * TV_FF);
     s->acc = xmalloc((size_t)TV_TILE * TV_FF * sizeof(int32_t));
+    if (!s->q8 || !s->kh || !s->vt || !s->vacc[0] || !s->vacc[1] || !s->h || !s->qkv || !s->y ||
+        !s->ln2 || !s->cos_t || !s->sin_t || !s->i8 || !s->g8 || !s->acc) {
+        scratch_free(s);
+        return -1;
+    }
+    memset(s->vt, 0, vsize);                                            // keys past T stay 0
+    TV_PROF(TV_P_ROPE, rotary_rows(0, T, s->cos_t, s->sin_t));
+    return 0;
 }
 
 static void scratch_free(scratch *s) {
@@ -467,6 +478,7 @@ static void dbg_qkv(ctx *c, const char *prefix, const scratch *s) {
     const int T = s->T;
     char name[96];
     int8_t *tmp = xmalloc((size_t)T * TV_C);
+    if (!tmp) return;                               // OOM: drop the debug view
     for (int h = 0; h < TV_HEADS; h++)
         for (int t = 0; t < T; t++)
             memcpy(tmp + ((size_t)h * T + t) * TV_HEAD_DIM, s->q8 + (size_t)t * TV_C + h * TV_HEAD_DIM, TV_HEAD_DIM);
@@ -640,9 +652,9 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
 }
 
 // x [T][C] is the residual input (overwritten); out receives the final LayerNorm (may alias x).
-static void stack_forward(ctx *c, const tv_stack *st, const char *name, float *x, int T, float *out) {
+static int stack_forward(ctx *c, const tv_stack *st, const char *name, float *x, int T, float *out) {
     scratch s;
-    scratch_alloc(&s, T);
+    if (scratch_alloc(&s, T)) return -1;
     char buf[96];
     for (int i = 0; i < st->count; i++) {
         snprintf(buf, sizeof buf, "%s.blocks.%d", name, i);
@@ -654,17 +666,22 @@ static void stack_forward(ctx *c, const tv_stack *st, const char *name, float *x
     layer_norm(x, T, TV_C, st->norm_w, st->norm_b, out);
     snprintf(buf, sizeof buf, "%s.final", name);
     dbg(c, buf, TV_F32, out, T, TV_C);
+    return 0;
 }
 
 static float gelu_f(float x) { return gelu(x); }
 
-static void predict_durations(ctx *c, const tv_model *m, const float *hidden, const int32_t *ids, int N, float speed,
-                              int32_t *dur) {
+static int predict_durations(ctx *c, const tv_model *m, const float *hidden, const int32_t *ids, int N, float speed,
+                             int32_t *dur) {
     float *win = xmalloc((size_t)N * 3 * TV_C * sizeof(float));
     float *h1 = xmalloc((size_t)N * TV_PRED * sizeof(float)), *h2 = xmalloc((size_t)N * TV_PRED * sizeof(float));
     int8_t *q = xmalloc((size_t)N * 3 * TV_C);
     int32_t *acc = xmalloc((size_t)N * TV_PRED * sizeof(int32_t));
     float *out = xmalloc((size_t)N * 2 * sizeof(float));
+    if (!win || !h1 || !h2 || !q || !acc || !out) {
+        tv_free(win); tv_free(h1); tv_free(h2); tv_free(q); tv_free(acc); tv_free(out);
+        return -1;
+    }
     windows3(hidden, N, TV_C, win);
     quantize(win, N * 3 * TV_C, m->dur1.in_scale, q);
     dbg(c, "dur.in", TV_I8, q, N, 3 * TV_C);
@@ -692,6 +709,7 @@ static void predict_durations(ctx *c, const tv_model *m, const float *hidden, co
     }
     dbg(c, "dur.out", TV_F32, out, N, 2);
     tv_free(win); tv_free(h1); tv_free(h2); tv_free(q); tv_free(acc); tv_free(out);
+    return 0;
 }
 
 static void collect_audio(void *user, const float *x, int n) {
@@ -703,11 +721,16 @@ static void collect_audio(void *user, const float *x, int n) {
 long tv_vocode(const tv_model *m, const float *ac, const float *pros, int T, const tv_options *opt, float *audio) {
     ctx c = {opt, 0};
     int8_t *q = xmalloc((size_t)T * TV_C);
+    if (!q) return -1;
     quantize(ac, T * TV_C, m->s_voc, q);
     dbg(&c, "voc.in", TV_I8, q, T, TV_C);
     float *harm = xmalloc((size_t)T * 98 * sizeof(float)), *nz = xmalloc((size_t)T * 36 * sizeof(float));
     float *f0 = xmalloc((size_t)T * sizeof(float));
     int32_t *acc = xmalloc((size_t)T * 98 * sizeof(int32_t));
+    if (!harm || !nz || !f0 || !acc) {
+        tv_free(q); tv_free(harm); tv_free(nz); tv_free(f0); tv_free(acc);
+        return -1;
+    }
     linear_f(&c, &m->harmonic, q, T, acc, harm);
     linear_f(&c, &m->noise, q, T, acc, nz);
     for (int f = 0; f < T; f++) {
@@ -718,6 +741,10 @@ long tv_vocode(const tv_model *m, const float *ac, const float *pros, int T, con
     // compares against the Python reference) lets the noise branch be trimmed under voiced frames
     // without touching fricatives. Inert unless tv_set_noise_voiced() asked for a trim.
     uint8_t *voiced = xmalloc((size_t)T);
+    if (!voiced) {
+        tv_free(q); tv_free(harm); tv_free(nz); tv_free(f0); tv_free(acc);
+        return -1;
+    }
     for (int f = 0; f < T; f++) voiced[f] = (uint8_t)(pros[f * 3 + 1] > 0.0f);
     tv_set_voiced_flag(voiced);
     int S = T * TV_HOP;
@@ -743,26 +770,42 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
         if (ids[t] < 0 || ids[t] >= m->vocab_size || stress[t] < 0 || stress[t] >= m->stress_levels) return -1;
     // ---- text encoder
     float *x = xmalloc((size_t)N * TV_C * sizeof(float)), *hidden = xmalloc((size_t)N * TV_C * sizeof(float));
+    if (!x || !hidden) { tv_free(x); tv_free(hidden); return -1; }
     for (int t = 0; t < N; t++)
         for (int i = 0; i < TV_C; i++)
             x[t * TV_C + i] = m->tokens[ids[t] * TV_C + i] + m->stress[stress[t] * TV_C + i] + m->voices[voice * TV_C + i];
-    stack_forward(&c, &m->encoder, "encoder", x, N, hidden);
+    if (stack_forward(&c, &m->encoder, "encoder", x, N, hidden)) {
+        tv_free(x); tv_free(hidden);
+        return -1;
+    }
+    // End-of-life frees (pure lifetime edit, no value changes). Measured with engine/host/peak.c:
+    // the vocoder-phase peak drops from 2674 to 1905 B/frame, the duration phase loses 768 B/token
+    // (x); the decode stacks keep 2304 B/frame (frames+ph+scratch) until a sliding-window project.
+    tv_free(x); x = NULL;                               // hidden holds the encoder result
     // ---- durations
     int32_t *dur = xmalloc((size_t)N * sizeof(int32_t));
-    predict_durations(&c, m, hidden, ids, N, opt->speed > 0 ? opt->speed : 1.0f, dur);
+    if (!dur) { tv_free(hidden); return -1; }
+    if (predict_durations(&c, m, hidden, ids, N, opt->speed > 0 ? opt->speed : 1.0f, dur)) {
+        tv_free(hidden); tv_free(dur);
+        return -1;
+    }
     if (opt->force_durations) memcpy(dur, opt->force_durations, N * sizeof(int32_t));
     dbg(&c, "durations", TV_I32, dur, 1, N);
     int T = 0;
     for (int t = 0; t < N; t++) T += dur[t];
-    if (T < 1) { tv_free(x); tv_free(hidden); tv_free(dur); return -2; }
+    if (T < 1) { tv_free(hidden); tv_free(dur); return -2; }
     if (opt->max_frames > 0 && T > opt->max_frames) {
         res->n_frames = T;
-        tv_free(x); tv_free(hidden); tv_free(dur);
+        tv_free(hidden); tv_free(dur);
         return TV_TOO_LONG;
     }
     // ---- repeat token states by duration, add position-in-token and voice
     float *frames = xmalloc((size_t)T * TV_C * sizeof(float)), *ph = xmalloc((size_t)T * TV_C * sizeof(float));
     uint8_t *vowel = xmalloc(T);
+    if (!frames || !ph || !vowel) {
+        tv_free(frames); tv_free(ph); tv_free(vowel); tv_free(hidden); tv_free(dur);
+        return -1;
+    }
     for (int t = 0, f = 0; t < N; t++) {
         int owned = dur[t] < 1 ? 1 : dur[t];
         float feat[3] = {0, 0, log1pf((float)owned) / 4.0f};
@@ -777,9 +820,14 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
             }
         }
     }
+    tv_free(hidden); hidden = NULL;                     // the frames copy owns the token states now
     // ---- prosody
-    stack_forward(&c, &m->prosody, "prosody_stack", frames, T, ph);
+    if (stack_forward(&c, &m->prosody, "prosody_stack", frames, T, ph)) {
+        tv_free(frames); tv_free(ph); tv_free(vowel); tv_free(dur);
+        return -1;
+    }
     float *pros = xmalloc((size_t)T * 3 * sizeof(float));
+    if (!pros) { tv_free(frames); tv_free(ph); tv_free(vowel); tv_free(dur); return -1; }
     float *ac_in = frames;                              // reuse
     for (int f = 0; f < T; f++) {
         const float *row = ph + (size_t)f * TV_C;
@@ -797,19 +845,28 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
             ac_in[(size_t)f * TV_C + i] = row[i] + (w[0] * cond[0] + w[1] * cond[1] + w[2] * cond[2] + m->prosody_proj_b[i]);
         }
     }
+    tv_free(vowel); vowel = NULL;                       // last read was the voicing clamp above
     dbg(&c, "prosody", TV_F32, pros, T, 3);
     // ---- acoustic
     float *ac = ph;                                     // final LN of the acoustic stack overwrites ph
-    stack_forward(&c, &m->acoustic, "acoustic_stack", ac_in, T, ac);
+    if (stack_forward(&c, &m->acoustic, "acoustic_stack", ac_in, T, ac)) {
+        tv_free(frames); tv_free(ph); tv_free(pros); tv_free(dur);
+        return -1;
+    }
+    tv_free(frames); frames = NULL;                     // ac_in aliased frames; ac (ph) feeds the vocoder
     dbg(&c, "acoustic", TV_F32, ac, T, TV_C);
     // ---- vocoder heads (int8) and source-filter synthesis (float)
     int S = T * TV_HOP;
     res->audio = opt->on_audio ? NULL : xmalloc((size_t)S * sizeof(float));
+    if (!opt->on_audio && !res->audio) {
+        tv_free(dur); tv_free(ph); tv_free(pros);
+        return -1;
+    }
     long voc = tv_vocode(m, ac, pros, T, opt, res->audio);
     if (voc < 0) {
         tv_free(res->audio); res->audio = NULL;
         tv_free(dur);
-        tv_free(x); tv_free(hidden); tv_free(frames); tv_free(ph); tv_free(vowel); tv_free(pros);
+        tv_free(ph); tv_free(pros);
         return -1;
     }
     c.saturations += voc;
@@ -817,6 +874,6 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
     res->n_frames = T;
     res->durations = dur;
     res->qacc_saturations = c.saturations;
-    tv_free(x); tv_free(hidden); tv_free(frames); tv_free(ph); tv_free(vowel); tv_free(pros);
+    tv_free(ph); tv_free(pros);
     return 0;
 }

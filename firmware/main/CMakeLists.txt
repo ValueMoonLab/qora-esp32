@@ -9,7 +9,7 @@ else()
     set(TV_FRONTEND_SRCS "phonemize.cpp" ${DIZIONE_SRCS})
 endif()
 idf_component_register(
-    SRCS "main.c" "tv_kernels_s3.c" "kernels_s3.S" "sentences.c" ${TV_FRONTEND_SRCS}
+    SRCS "main.c" "tv_kernels_s3.c" "tv_arena.c" "kernels_s3.S" "sentences.c" ${TV_FRONTEND_SRCS}
          "../boards/${BOARD}/board.c" "../drivers/es8311.c" "../drivers/i2s_player.c" "../drivers/ws2812.c"
          "../../engine/tv.c" "../../engine/tv_dsp.c"
     INCLUDE_DIRS "." "../drivers" "../../engine" "../../third_party/dizione"
