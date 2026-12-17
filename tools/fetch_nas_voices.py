@@ -1,10 +1,13 @@
 """Pull the same sentence from the NAS tiny-voca ONNX server (float reference, all four voices) so
 buzz metrics compare engine vs model on identical text instead of different recordings.
 
-    python tools/fetch_nas_voices.py [--host 10.0.0.91] [--text 你好，世界。今天的天气很不错。]
+    python tools/fetch_nas_voices.py [--host <nas-ip-or-name>] [--text 你好，世界。今天的天气很不错。]
+
+The host is not hardcoded: pass --host or set QORA_NAS_HOST (this is a public repo).
 """
 import argparse
 import json
+import os
 import urllib.request
 import wave
 from pathlib import Path
@@ -23,7 +26,8 @@ def fetch(host, voice, text):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="10.0.0.91")
+    ap.add_argument("--host", default=os.environ.get("QORA_NAS_HOST", ""),
+                    help="NAS address (or set QORA_NAS_HOST); required if neither is given")
     ap.add_argument("--text", default=TEXT)
     ap.add_argument("--voices", default="F2,M2,F3,M3")
     a = ap.parse_args()

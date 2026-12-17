@@ -52,7 +52,7 @@ out = subprocess.run([args.exe, args.bin, str(src)], capture_output=True, text=T
 # hard cases: the corpus is mostly template text, so add the awkward things the device will see
 EXTRA = ["2026年了，AI越来越强。", "请播放周杰伦的《稻香》。", "温度是25.5摄氏度，湿度60%。",
          "你好，世界！今天天气不错——真的吗？", "请把音量调到50%，然后安静一会儿。",
-         "Chrome打开网页很慢，WiFi信号不好。", "他一边说'你好'，一边挥手。", "小月月，邱小月，猛飞斯。",
+         "Chrome打开网页很慢，WiFi信号不好。", "他一边说'你好'，一边挥手。", "张三丰，慕容雪，欧阳娜娜。",
          "人工智能、机器学习、深度学习——它们有什么区别？", "3.14159乘以2等于6.28318。",
          "重庆的银行很多，行长的儿子很行。", "他还了钱，还说对不起。", "六十六岁的老刘买了一个6。",
          "C盘还有多少空间？", "李师傅在做_license_的事。"]
