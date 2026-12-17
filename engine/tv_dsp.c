@@ -342,7 +342,7 @@ static void branch_step(branch *b, sources *src) {
     }
     uint64_t t0 = tv_time_us();
     response(b, src, m);
-    tv_prof[TV_P_VOC_CEP] += tv_time_us() - t0;
+    tv_prof[TV_CORE_ID()][TV_P_VOC_CEP] += tv_time_us() - t0;
     t0 = tv_time_us();
     for (int i = 0; i < fft_n; i++) b->seg[i] = b->win[i] * b->window[i];
     rfft(b->seg, fft_n, b->re, b->im, b->tr, b->ti);
@@ -367,7 +367,7 @@ static void branch_step(branch *b, sources *src) {
     memset(b->ola + fft_n - hop, 0, hop * sizeof(float));
     memset(b->env + fft_n - hop, 0, hop * sizeof(float));
     b->m++;
-    tv_prof[TV_P_VOC_SHAPE] += tv_time_us() - t0;
+    tv_prof[TV_CORE_ID()][TV_P_VOC_SHAPE] += tv_time_us() - t0;
 }
 
 typedef struct {
@@ -423,8 +423,8 @@ void tv_set_deringer(float depth, float fc_hz, float start_db, float end_db) {
     g_a1 = -2.0f * cw / a0; g_a2 = (1.0f - al) / a0;
 }
 
-void tv_vocoder_stream(const float *h, const float *n, const float *f0, const float *noise, uint64_t seed, int T,
-                       tv_audio_fn sink, void *user) {
+int tv_vocoder_stream(const float *h, const float *n, const float *f0, const float *noise, uint64_t seed, int T,
+                      tv_audio_fn sink, void *user) {
     const int S = T * TV_HOP;
     branch *hb = malloc(sizeof(branch)), *nb = malloc(sizeof(branch));
     float *out = malloc(VOC_BLOCK * sizeof(float));
@@ -434,7 +434,7 @@ void tv_vocoder_stream(const float *h, const float *n, const float *f0, const fl
         fprintf(stderr, "tv: vocoder out of memory (branch %u x2 + block %u B)\n",
                 (unsigned)sizeof(branch), (unsigned)(VOC_BLOCK * sizeof(float)));
         free(hb); free(nb); free(out);
-        return;
+        return -1;
     }
     sources src = {h, n, T, {f0, T, 0, 0, 0, 0}, noise, 0x9E3779B97F4A7C15ULL ^ (seed << 1 | 1), 0};
     branch_init(hb, SYNTH_FFT, SYNTH_HOP, 1, S);
@@ -489,6 +489,7 @@ void tv_vocoder_stream(const float *h, const float *n, const float *f0, const fl
         emitted += k;
     }
     free(hb); free(nb); free(out);
+    return 0;
 }
 
 typedef struct { float *dst; int n; } collect_state;
@@ -498,7 +499,7 @@ static void collect(void *user, const float *x, int n) {
     c->n += n;
 }
 
-void tv_vocoder(const float *h, const float *n, const float *f0, const float *noise, int T, float *audio) {
+int tv_vocoder(const float *h, const float *n, const float *f0, const float *noise, int T, float *audio) {
     collect_state c = {audio, 0};
-    tv_vocoder_stream(h, n, f0, noise, 0, T, collect, &c);
+    return tv_vocoder_stream(h, n, f0, noise, 0, T, collect, &c);
 }

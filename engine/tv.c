@@ -277,17 +277,19 @@ void tv_model_free(tv_model *m) {
 }
 
 // ---------------------------------------------------------------- profiling
-uint64_t tv_prof[TV_P_COUNT];
+uint64_t tv_prof[TV_PROF_CORES][TV_P_COUNT];
 static const char *const prof_names[TV_P_COUNT] = {"matmul (int8)", "matmul epilogue", "attention pass 1 (cpu)",
     "softmax", "attention pass 2 (cpu)",
     "layernorm", "depthwise conv", "quantize", "gelu table", "rotary", "vocoder cepstrum", "vocoder stft filter",
     "vocoder pulses"};
 void tv_profile_reset(void) { memset(tv_prof, 0, sizeof tv_prof); }
 void tv_profile_report(void) {
-    uint64_t total = 0;
-    for (int i = 0; i < TV_P_COUNT; i++) total += tv_prof[i];
+    uint64_t sum[TV_P_COUNT] = {0}, total = 0;
+    for (int core = 0; core < TV_PROF_CORES; core++)
+        for (int i = 0; i < TV_P_COUNT; i++) sum[i] += tv_prof[core][i];
+    for (int i = 0; i < TV_P_COUNT; i++) total += sum[i];
     for (int i = 0; i < TV_P_COUNT; i++)
-        printf("  %-22s %9.1f ms  %5.1f%%\n", prof_names[i], tv_prof[i] / 1000.0, total ? 100.0 * tv_prof[i] / total : 0.0);
+        printf("  %-22s %9.1f ms  %5.1f%%\n", prof_names[i], sum[i] / 1000.0, total ? 100.0 * sum[i] / total : 0.0);
     printf("  %-22s %9.1f ms\n", "(sum of the above)", total / 1000.0);
 }
 
@@ -308,7 +310,7 @@ static void quantize(const float *x, int n, float scale, int8_t *q) {
     uint64_t t0 = tv_time_us();
     const float inv = 1.0f / scale;
     for (int i = 0; i < n; i++) q[i] = tv_quant(x[i], inv);
-    tv_prof[TV_P_QUANT] += tv_time_us() - t0;
+    tv_prof[TV_CORE_ID()][TV_P_QUANT] += tv_time_us() - t0;
 }
 
 // y = dequantized matmul + bias (float output).
@@ -347,7 +349,7 @@ static void layer_norm_q8(const float *x, int T, int C, const float *w, const fl
             qt[i] = tv_quant(y, qinv);
         }
     }
-    tv_prof[TV_P_NORM] += tv_time_us() - t0;
+    tv_prof[TV_CORE_ID()][TV_P_NORM] += tv_time_us() - t0;
 }
 
 static void layer_norm(const float *x, int T, int C, const float *w, const float *b, float *y) {
@@ -362,7 +364,7 @@ static void layer_norm(const float *x, int T, int C, const float *w, const float
         float inv = 1.0f / sqrtf(var / C + 1e-5f);
         for (int i = 0; i < C; i++) yt[i] = (xt[i] - mean) * inv * w[i] + b[i];
     }
-    tv_prof[TV_P_NORM] += tv_time_us() - t0;
+    tv_prof[TV_CORE_ID()][TV_P_NORM] += tv_time_us() - t0;
 }
 
 static void windows3(const float *x, int T, int C, float *y) {
@@ -575,7 +577,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
                     }
                 }
         }
-        tv_prof[TV_P_ROPE] += tv_time_us() - t_rope;
+        tv_prof[TV_CORE_ID()][TV_P_ROPE] += tv_time_us() - t_rope;
         int8_t kq[TV_C], vq[TV_C];
         for (int r = 0; r < rows; r++) {
             const float *row = s->qkv + (size_t)r * 3 * TV_C;
@@ -595,8 +597,8 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
         int rows = T - t0 < TV_TILE ? T - t0 : TV_TILE;
         attn_job ja = {b, s, t0, rows, t0, 0, TV_HEADS / 2, 0, 0, 0, 0}, jb = {b, s, t0, rows, t0, TV_HEADS / 2, TV_HEADS, 1, 0, 0, 0};
         tv_parallel2(attn_run, &ja, &jb);
-        tv_prof[TV_P_ATTN_DOT] += ja.t_qk + jb.t_qk;     // pass 1
-        tv_prof[TV_P_ATTN_PV] += ja.t_pv + jb.t_pv;      // pass 2: dots again, weights, weights . values
+        tv_prof[TV_CORE_ID()][TV_P_ATTN_DOT] += ja.t_qk + jb.t_qk;     // pass 1
+        tv_prof[TV_CORE_ID()][TV_P_ATTN_PV] += ja.t_pv + jb.t_pv;      // pass 2: dots again, weights, weights . values
         quantize(s->y, rows * TV_C, b->s_attn, s->i8);
         snprintf(name, sizeof name, "%s.attn", prefix); dbg_tile(c, &s->d_attn, name, TV_I8, s->i8, t0, rows, TV_C, T);
         linear_add(c, &b->out, s->i8, rows, x + (size_t)t0 * TV_C);
@@ -621,7 +623,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
                 }
                 s->i8[(size_t)r * TV_C + ch] = tv_quant(v, dw_inv);
             }
-        tv_prof[TV_P_DW] += tv_time_us() - t_dw;
+        tv_prof[TV_CORE_ID()][TV_P_DW] += tv_time_us() - t_dw;
         snprintf(name, sizeof name, "%s.dw", prefix); dbg_tile(c, &s->d_dw, name, TV_I8, s->i8, t0, rows, TV_C, T);
         int8_t *g = s->g8;
         if (c->opt->debug) {        // unfused, so the pre-activation codes can be checked too
@@ -719,16 +721,17 @@ long tv_vocode(const tv_model *m, const float *ac, const float *pros, int T, con
     for (int f = 0; f < T; f++) voiced[f] = (uint8_t)(pros[f * 3 + 1] > 0.0f);
     tv_set_voiced_flag(voiced);
     int S = T * TV_HOP;
+    int rc = 0;
     if (opt->on_audio) {
-        tv_vocoder_stream(harm, nz, f0, opt->noise, opt->seed, T, opt->on_audio, opt->audio_user);
+        rc = tv_vocoder_stream(harm, nz, f0, opt->noise, opt->seed, T, opt->on_audio, opt->audio_user);
     } else {
         float *cursor = audio;
-        tv_vocoder_stream(harm, nz, f0, opt->noise, opt->seed, T, collect_audio, &cursor);
-        dbg(&c, "audio", TV_F32, audio, 1, S);
+        rc = tv_vocoder_stream(harm, nz, f0, opt->noise, opt->seed, T, collect_audio, &cursor);
+        if (!rc) dbg(&c, "audio", TV_F32, audio, 1, S);
     }
     tv_set_voiced_flag(NULL);
     tv_free(q); tv_free(harm); tv_free(nz); tv_free(f0); tv_free(acc); tv_free(voiced);
-    return c.saturations;
+    return rc ? rc : c.saturations;
 }
 
 int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, int N, int voice,
@@ -736,6 +739,8 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
     ctx c = {opt, 0};
     memset(res, 0, sizeof *res);
     if (N < 1 || voice < 0 || voice >= m->num_voices) return -1;
+    for (int t = 0; t < N; t++)
+        if (ids[t] < 0 || ids[t] >= m->vocab_size || stress[t] < 0 || stress[t] >= m->stress_levels) return -1;
     // ---- text encoder
     float *x = xmalloc((size_t)N * TV_C * sizeof(float)), *hidden = xmalloc((size_t)N * TV_C * sizeof(float));
     for (int t = 0; t < N; t++)
@@ -800,7 +805,14 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
     // ---- vocoder heads (int8) and source-filter synthesis (float)
     int S = T * TV_HOP;
     res->audio = opt->on_audio ? NULL : xmalloc((size_t)S * sizeof(float));
-    c.saturations += tv_vocode(m, ac, pros, T, opt, res->audio);
+    long voc = tv_vocode(m, ac, pros, T, opt, res->audio);
+    if (voc < 0) {
+        tv_free(res->audio); res->audio = NULL;
+        tv_free(dur);
+        tv_free(x); tv_free(hidden); tv_free(frames); tv_free(ph); tv_free(vowel); tv_free(pros);
+        return -1;
+    }
+    c.saturations += voc;
     res->n_samples = S;
     res->n_frames = T;
     res->durations = dur;

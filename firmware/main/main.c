@@ -252,8 +252,10 @@ static int say_piece(char *text, int voice, unsigned seed, int depth) {
         stream_state st = {0};
         board_show_text(text);
         tv_profile_reset();
-        tv_options opt = {.speed = 1.0f, .seed = seed, .max_frames = frame_budget(), .on_audio = on_audio, .audio_user = &st};
-        tv_result r;
+        int budget = frame_budget();
+        if (budget <= 0) { printf("  out of memory (frame budget %d): %s\n", budget, text); return -1; }
+        tv_options opt = {.speed = 1.0f, .seed = seed, .max_frames = budget, .on_audio = on_audio, .audio_user = &st};
+        tv_result r = {0};
         int64_t t0 = esp_timer_get_time();
         int rc = n > 0 ? tv_synthesize(&model, ids, stress, n, voice, &opt, &r) : TV_TOO_LONG;
         if (rc == 0) {

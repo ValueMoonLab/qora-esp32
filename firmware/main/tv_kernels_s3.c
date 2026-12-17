@@ -152,6 +152,7 @@ static void worker(void *unused) {
 }
 
 void tv_parallel2(void (*fn)(void *), void *a, void *b) {
+    if (!go_sem || !done_sem) { fn(a); fn(b); return; }
     worker_fn = fn;
     worker_arg = b;
     xSemaphoreGive(go_sem);
@@ -164,7 +165,13 @@ void tv_kernels_init(void) {
     if (go_sem) return;
     go_sem = xSemaphoreCreateBinary();
     done_sem = xSemaphoreCreateBinary();
-    xTaskCreatePinnedToCore(worker, "tv_worker", 8192, NULL, configMAX_PRIORITIES - 2, NULL, 1);
+    if (!go_sem || !done_sem ||
+        xTaskCreatePinnedToCore(worker, "tv_worker", 8192, NULL, configMAX_PRIORITIES - 2, NULL, 1) != pdPASS) {
+        if (go_sem) vSemaphoreDelete(go_sem);
+        if (done_sem) vSemaphoreDelete(done_sem);
+        go_sem = done_sem = NULL;
+        printf("tv: worker init failed, tv_parallel2 runs on one core\n");
+    }
 }
 
 long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {

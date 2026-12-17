@@ -70,7 +70,12 @@ int i2s_player_start(const i2s_player_pins *p) {
     sc.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
     if (i2s_channel_init_std_mode(tx, &sc) || i2s_channel_enable(tx)) return -2;
     queue = xQueueCreate(8, sizeof(chunk));
-    xTaskCreatePinnedToCore(player, "player", 4096, NULL, 10, NULL, 0);
+    if (!queue) return -3;
+    if (xTaskCreatePinnedToCore(player, "player", 4096, NULL, 10, NULL, 0) != pdPASS) {
+        vQueueDelete(queue);
+        queue = NULL;
+        return -3;
+    }
     return 0;
 }
 

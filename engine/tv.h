@@ -123,21 +123,29 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
                   const tv_options *opt, tv_result *out);
 
 // Last stage alone: acoustic features [T][192] + prosody [T][3] -> audio [T*hop] (or opt->on_audio).
-// Returns saturations.
+// Returns saturations, or -1 if the vocoder ran out of memory.
 long tv_vocode(const tv_model *m, const float *acoustic, const float *prosody, int T, const tv_options *opt, float *audio);
 
 // ---------------------------------------------------------------- profiling (microseconds per op category)
 enum { TV_P_MATMUL, TV_P_EPILOGUE, TV_P_ATTN_DOT, TV_P_SOFTMAX, TV_P_ATTN_PV, TV_P_NORM, TV_P_DW, TV_P_QUANT, TV_P_GELU, TV_P_ROPE,
        TV_P_VOC_CEP, TV_P_VOC_SHAPE, TV_P_VOC_PULSE, TV_P_COUNT };
-extern uint64_t tv_prof[TV_P_COUNT];
+#define TV_PROF_CORES 2             // one counter slot per core: tv_parallel2 jobs must not share one
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#define TV_CORE_ID() xPortGetCoreID()
+#else
+#define TV_CORE_ID() 0
+#endif
+extern uint64_t tv_prof[TV_PROF_CORES][TV_P_COUNT];
 uint64_t tv_time_us(void);          // provided by the kernel backend
 void tv_profile_reset(void);
 void tv_profile_report(void);       // printf, one line per category
-#define TV_PROF(id, stmt) do { uint64_t tv_t0_ = tv_time_us(); stmt; tv_prof[id] += tv_time_us() - tv_t0_; } while (0)
+#define TV_PROF(id, stmt) do { uint64_t tv_t0_ = tv_time_us(); stmt; tv_prof[TV_CORE_ID()][id] += tv_time_us() - tv_t0_; } while (0)
 
 // ---------------------------------------------------------------- internals shared with the DSP file
-void tv_vocoder_stream(const float *harmonic, const float *noise_params, const float *f0, const float *noise,
-                       uint64_t seed, int T, tv_audio_fn sink, void *user);
+int tv_vocoder_stream(const float *harmonic, const float *noise_params, const float *f0, const float *noise,
+                      uint64_t seed, int T, tv_audio_fn sink, void *user);   // 0, or -1 on out of memory
 void tv_set_noise_gain(float gain);  // 1.0 = as trained; trims the vocoder noise branch (buzz)
 void tv_set_voc_tone(float harmonic_limit, float lifter_tau);  // 0 = keep default (0.47 / 4.0)
 void tv_set_noise_voiced(float gain);        // noise-branch gain on VOICED frames only (1.0 = trained)
@@ -145,8 +153,8 @@ void tv_set_voiced_flag(const uint8_t *v);   // per-frame voicing table, NULL = 
 void tv_set_deringer(float depth, float fc_hz, float start_db, float end_db);  // HF trim of sub-peak release frames (depth 0 = off)
 void tv_set_harm_tilt(float amount, float f_ref_hz, float lo_db, float hi_db);  // harmonic-branch 6 dB/oct tilt, model-energy gated (0 = off)
 void tv_harm_tilt_stats(int *frames, float *mean_gate, float *max_gate);        // how much the tilt gate opened
-void tv_vocoder(const float *harmonic /*[T][98]*/, const float *noise_params /*[T][36]*/, const float *f0 /*[T]*/,
-                const float *noise /*[T*hop]*/, int T, float *audio /*[T*hop]*/);
+int tv_vocoder(const float *harmonic /*[T][98]*/, const float *noise_params /*[T][36]*/, const float *f0 /*[T]*/,
+               const float *noise /*[T*hop]*/, int T, float *audio /*[T*hop]*/);
 
 #ifdef __cplusplus
 }

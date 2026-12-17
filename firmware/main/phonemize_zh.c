@@ -105,7 +105,7 @@ int tvp_init(const void *container, size_t size) {
     }
     int meta_n = 0;
     const int32_t *meta = blob_i32(&f, "zh.meta", &meta_n);
-    if (!meta || meta_n < 13) {
+    if (!meta || meta_n < 14) {
         snprintf(Z.err, sizeof Z.err, "zh.meta missing or too short (%d)", meta_n);
         return -1;
     }
@@ -115,7 +115,7 @@ int tvp_init(const void *container, size_t size) {
     }
     Z.id_bos = meta[4]; Z.id_eos = meta[5]; Z.id_sp = meta[6]; Z.id_unk = meta[7];
     Z.cjk_lo = meta[9]; Z.cjk_hi = meta[10]; Z.first_phone = meta[12];
-    Z.max_word = meta[3];
+    Z.max_word = meta[3] > ZH_MAX_ENTRY / 3 ? ZH_MAX_ENTRY / 3 : meta[3];
     int np = meta[11], nt = meta[8];
     if (np > ZH_MAX_PAIRS) np = ZH_MAX_PAIRS;
     if (nt > ZH_MAX_PAIRS) nt = ZH_MAX_PAIRS;

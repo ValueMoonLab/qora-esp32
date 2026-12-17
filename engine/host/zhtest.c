@@ -35,6 +35,7 @@ int main(int argc, char **argv) {
     char *text = slurp(argv[2], &tlen);
     if (!text) return 2;
     int max = argc > 3 ? atoi(argv[3]) : 512;
+    if (max > 4096) max = 4096;
     static int32_t ids[4096], stress[4096];
 
     char *line = text;
