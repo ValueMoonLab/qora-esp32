@@ -4,17 +4,20 @@ Technical notes for working on this repo. The user-facing guide is [README.md](R
 
 ## What this is
 
-A from-scratch inference engine for tiny-voca on the ESP32-S3 (240 MHz dual-core Xtensa LX7 with
-PIE SIMD, 8 MB octal PSRAM, 16 MB quad flash), with int8 weights and activations (W8A8), plus the
-whole text-to-speaker path on the board: sentence splitting, the dizione phonemizer, synthesis and
-the ES8311 speaker codec.
+A from-scratch inference engine for Chinese (and, on the English upstream path, English) TTS on the
+ESP32-S3 (240 MHz dual-core Xtensa LX7 with PIE SIMD), with int8 weights and activations (W8A8) and
+the whole text-to-speaker path on the board: sentence splitting, a table-only Mandarin front end,
+synthesis and the I2S speaker codec.
 
-Users flash prebuilt files from [Hugging Face](https://huggingface.co/ngxson/tiny-voca-esp32s3)
-(`hf download ngxson/tiny-voca-esp32s3 --local-dir out`): the merged firmware per board, `tvoca.bin`,
-`phonemizer.bin` and the test vector. Only exporting or evaluating the model needs the tiny-voca
-source: the tools read `TINY_VOCA_DIR` (a tiny-voca checkout, default: this repo's parent folder) and
-`TINY_VOCA_WEIGHTS` (default: `$TINY_VOCA_DIR/weights`, else `$TINY_VOCA_DIR/../models/tiny-voca`),
-and write to this repo's `out/`.
+The primary target is the **M5Stack Cardputer (ESP32-S3FN8: 8 MB flash, no PSRAM)**. The Waveshare
+board with 8 MB octal PSRAM remains supported for the English upstream model and for the
+PSRAM-backed Chinese configuration.
+
+The Chinese model comes from [ValueMoonLab/qora-voca-zh](https://github.com/ValueMoonLab/qora-voca-zh);
+its tools read `QORA_VOCA_ZH_DIR` (default: a `qora-voca-zh` sibling of this repo) and write
+`out_zh/tvoca.bin` / `out_zh/phonemizer_zh.bin`. The English path keeps the upstream tiny-voca
+inputs: `TINY_VOCA_DIR` / `TINY_VOCA_WEIGHTS` and `out/`. Release builds are assembled with
+`tools/release.py`.
 
 ## Layout
 
@@ -24,6 +27,11 @@ and write to this repo's `out/`.
 | `tools/quant_eval.py` | Renders quantization variants and measures them against fp32 (mel L1, F0 cents, voicing, durations) |
 | `tools/export.py` | Calibrates static scales, writes `out/tvoca.bin` and test vectors `out/test0.bin` / `out/test0_dev.bin` |
 | `tools/pack_phonemizer.py` | Packs dizione's data files into `out/phonemizer.bin` |
+| `tools/export_zh.py` | Chinese model: calibrates scales, writes `out_zh/tvoca.bin` (+ `test0.bin` / `test0_dev.bin`) and the `voice.names` tensor |
+| `tools/build_zh_front.py` | Bakes pypinyin readings + phrase overrides into `out_zh/zh_tables.json` (needs qora-voca-zh) |
+| `tools/pack_zh_front.py` | Packs those tables into `out_zh/phonemizer_zh.bin`, the Chinese front-end data |
+| `tools/release.py` | Builds `out/hf/`: copies model/phonemizer/licenses, merges firmware, fills SHA-256s and the model card |
+| `tools/qora_paths.py` | Shared paths (`ROOT`, `OUT`, `OUT_ZH`, `ZH_REPO`) and serial-port auto-detection for the host tools |
 | `tools/compare_dump.py` | Audio-level distance between two dumps (prosody + audio) |
 | `tools/serial_dump.py` | Reads the console, decodes `TVDUMP` base64 blocks into a dump; can send a command (`TEST`) |
 | `tools/console.py` | Sends console lines and prints replies up to the next `READY` |
@@ -116,6 +124,11 @@ memory, and the unknown-word GRU is faster (weight rows read once per word, the 
 both cores, dot lanes in registers, memoized words), with identical results. Dictionary words cost
 about 0.2 ms each, unknown words about 0.3 s. Setup takes 3.5 s at boot.
 
+The Chinese build replaces the dizione path with `firmware/main/phonemize_zh.c`: a table-only front
+end (`zh.words` / `zh.chars` / `zh.trans` / `zh.punct`, optional `zh.seg.*` hints) under the same
+`tvp_init` / `tvp_phonemize` / `tvp_error` API (`firmware/main/phonemize.h`). No C++ runtime and no
+5.4 MB dictionary are linked; the data is `out_zh/phonemizer_zh.bin` (~980 KB).
+
 ## Boards
 
 The app talks to the hardware only through `firmware/main/board.h`: `board_init`, `board_play`
@@ -131,9 +144,40 @@ adds flash size and mode, PSRAM mode and the partition table path.
 
 To add a board: copy `boards/waveshare_s3_audio`, change the pins and the amplifier/power glue in
 `board.c`, set flash and PSRAM in its `sdkconfig.defaults`, and size `partitions.csv` to the flash.
-Shared hardware code goes to `drivers/`. Current needs: about 11.4 MB of flash (app 1.2 MB, model
-4.85 MB, phonemizer data 5.4 MB, test vector 0.3 MB) and 8 MB of PSRAM (phonemizer ~2.9 MB,
-synthesis ~0.7 MB + 2.7 KB per frame; octal PSRAM, quad is slower).
+Shared hardware code goes to `drivers/`. The English upstream path needs about 11.4 MB of flash
+(app 1.2 MB, model 4.85 MB, dizione data 5.4 MB, test vector 0.3 MB) and 8 MB of PSRAM (phonemizer
+~2.9 MB, synthesis ~0.7 MB + 2.7 KB per frame; octal PSRAM, quad is slower). The Chinese Cardputer
+image needs no PSRAM: 4.85 MB of model + ~1 MB of front-end data fit the 8 MB flash, and synthesis
+runs from a ~176 KB internal-RAM arena (see `firmware/main/tv_budget.h`).
+
+### M5Stack Cardputer (`cardputer`) — Chinese primary, no PSRAM
+
+ESP32-S3FN8: 8 MB quad flash at 80 MHz QIO, **no PSRAM**
+(`boards/cardputer/sdkconfig.defaults` turns `SPIRAM` off; the flash/PKG fuses were read over the
+boot ROM). Audio is I2S to an NS4168 with no MCLK (BCLK 41 / LRCLK 43 / DOUT 42, software volume)
+and one WS2812 on GPIO 21. Partitions (`boards/cardputer/partitions.csv`): app 1 MB at 0x10000,
+`model` 0x4A0000 at 0x110000, `phonemizer` 1 MB at 0x5B0000 — **no `testvec` partition**, so
+`main.c` runs with `have_test = 0`.
+
+Build the Chinese firmware with `-DTV_ZH_FRONTEND=ON` (pure C `phonemize_zh.c`; dizione and its
+5.4 MB dictionary are not compiled):
+
+```bash
+build_zh.bat cardputer                            # Windows CMD, repo root
+cd firmware && BOARD=cardputer ./run.sh --data    # macOS/Linux
+```
+
+`firmware/main/CMakeLists.txt` sets `TV_TILE=4` and `TV_VOC_BLOCK=1024` for this board (the tile=64
+scratch is 684,544 B) and drops the `third_party/dizione` include dir for the Chinese front end. The
+no-PSRAM memory budget is modelled in `firmware/main/tv_budget.h`, shared by `main.c`,
+`zhsay`/`arenatest` and `mem_model.py`: after `i2s_player_drain()` the arena run is 180,176 B, which
+funds **42 frames / 30 tokens** (the observed worst single char is 42 frames). The gates are
+`tv_budget_token_fit()` before synthesis and `tv_budget_frame_fit()` on the predicted frame count;
+`tv.c` returns `TV_TOO_LONG` and `main.c` splits recursively, so no character is dropped.
+
+Chinese front-end data: `tools/build_zh_front.py` (needs qora-voca-zh) bakes `out_zh/zh_tables.json`,
+then `tools/pack_zh_front.py` writes `out_zh/phonemizer_zh.bin`. The model is `tools/export_zh.py` →
+`out_zh/tvoca.bin` (including a `voice.names` tensor naming F2/M2/M3).
 
 ### Waveshare ESP32-S3-AUDIO-Board (`waveshare_s3_audio`)
 
@@ -162,6 +206,21 @@ PSRAM): it needs the phonemizer data compacted (the 3.3 MB lexicon text, float G
 
 ## Exporting the model
 
+### Chinese (qora-voca-zh, the primary path)
+
+```bash
+git clone https://github.com/ValueMoonLab/qora-voca-zh ../qora-voca-zh && pip install -e "../qora-voca-zh"
+export QORA_VOCA_ZH_DIR=../qora-voca-zh          # default: ../qora-voca-zh anyway
+python tools/export_zh.py                        # out_zh/tvoca.bin, test0.bin, test0_dev.bin
+python tools/build_zh_front.py                   # out_zh/zh_tables.json
+python tools/pack_zh_front.py                    # out_zh/phonemizer_zh.bin
+```
+
+Calibration is deterministic, so the same checkpoint gives the same `tvoca.bin`. `export_zh.py`
+also appends the `voice.names` tensor that `main.c` uses to print the F2/M2/M3 voice names.
+
+### English (upstream tiny-voca path, Waveshare)
+
 ```bash
 git clone https://github.com/n4ze3m/tiny-voca ../tiny-voca && pip install -e "../tiny-voca"
 hf download n4ze3m/tiny-voca --local-dir ../tiny-voca/weights
@@ -175,14 +234,21 @@ Calibration is deterministic, so the same checkpoint gives the same `tvoca.bin`.
 ## Releasing prebuilt files
 
 ```bash
-cd firmware && idf.py -B build/release -DBOARD=<board> build
-cd build/release && esptool --chip esp32s3 merge-bin -o ../../../out/hf/<board>/firmware.bin @flash_args
+python tools/release.py                                    # cardputer, into out/hf/
+python tools/release.py --board waveshare_s3_audio         # extra board
 ```
 
-`out/hf/` also holds `tvoca.bin`, `phonemizer.bin`, `test0_dev.bin`, `licenses/` (tiny-voca,
-CMUdict and homograph data, whose contents are inside `phonemizer.bin`) and the model card
-`README.md`. Flash the exact files once before uploading (`hf upload ngxson/tiny-voca-esp32s3 out/hf .`),
-then run `TEST` and compare with the host.
+`tools/release.py` copies `out_zh/tvoca.bin`, `out_zh/phonemizer_zh.bin`, optional
+`out_zh/test0_dev.bin`, `LICENSE`, `NOTICE` and `third_party/dizione/LICENSE` into `out/hf/`, merges
+each board's `firmware/build/<board>` with `esptool merge-bin ... @flash_args` (build it first;
+`--no-firmware` skips this), fills the `SHA256_TABLE` / `COMMIT` placeholders in `tools/hf_readme.md`
+and writes `SHA256SUMS`. Flash the exact files once before uploading, then run `TEST` and compare
+with the host.
+
+The English upstream release can still use the manual path: build with
+`idf.py -B build/release -DBOARD=<board> build`, then
+`esptool --chip esp32s3 merge-bin -o out/hf/<board>/firmware.bin @flash_args` from
+`firmware/build/release`.
 
 ## Validation workflow
 

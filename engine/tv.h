@@ -118,7 +118,10 @@ typedef struct {
     long qacc_saturations;          // must be 0
 } tv_result;
 
+// tv_synthesize returns 0 on success, TV_TOO_LONG when the predicted frame count exceeds
+// tv_options.max_frames, TV_OOM when an allocation failed, or -1 for invalid arguments.
 #define TV_TOO_LONG (-3)            // predicted frames exceed tv_options.max_frames; split the text
+#define TV_OOM (-4)                 // allocation failed
 int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, int n_tokens, int voice,
                   const tv_options *opt, tv_result *out);
 

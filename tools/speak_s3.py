@@ -10,6 +10,8 @@ ready and the previous one has finished; any wait between sentences is a gap.
 """
 import argparse, base64, os, signal, subprocess, sys, time, wave
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import qora_paths
 import serial
 
 REPO = Path(__file__).resolve().parents[1]                     # this repo; outputs go to REPO / "out"
@@ -114,8 +116,8 @@ def main():
     global args
     parser = argparse.ArgumentParser()
     parser.add_argument("--text", required=True)
-    parser.add_argument("--voice", choices=("F2", "M2"), default="M2")
-    parser.add_argument("--port", default="/dev/cu.usbmodem1201")
+    parser.add_argument("--voice", choices=("F2", "M2", "M3"), default="M2")
+    parser.add_argument("--port", default=None, help="serial port (auto-detected if omitted)")
     parser.add_argument("--out", default=str(REPO / "out/s3.wav"))
     parser.add_argument("--phonemizer", default=str(WEIGHTS / "phonemizer"))
     parser.add_argument("--dizione", default=str(REPO / "out/bin/dizione_cli"))
@@ -124,6 +126,7 @@ def main():
     args = parser.parse_args()
     signal.signal(signal.SIGALRM, lambda *_: sys.exit("[speak_s3: hard timeout]"))
     signal.alarm(args.timeout)
+    args.port = qora_paths.require_port(args.port)
 
     if Path(args.dizione).exists():
         dizione = Dizione(args.dizione, args.phonemizer)
@@ -134,7 +137,7 @@ def main():
         def to_tokens(text):
             p, missing = phonemize(text, lexicon)
             return (list(p.ids), list(p.stress)), missing
-    voice = 0 if args.voice == "F2" else 1
+    voice = {"F2": 0, "M2": 1, "M3": 2}[args.voice]
     board = Board(args.port)
     board.wait_ready(30)
     pcm_all, rows, gap = [], [], int(0.25 * 24000)

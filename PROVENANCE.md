@@ -29,9 +29,11 @@ upstream, in the order it was done:
 4. `fix(zh)` — **make a typed Chinese phrase actually reach the synthesizer**: the sentence
    splitter only counted ASCII alnum as content (every Chinese-only utterance was dropped in
    silence); `frame_budget()` subtracted its fixed cost from free PSRAM, which is negative
-   without PSRAM, so it returned a budget of zero frames; `tv_vocoder_stream` malloc'd two
+   without PSRAM, so it returned a budget of zero frames; `tv_vocoder_stream` allocated two
    branches and a block buffer without checking, turning an allocation failure into a
-   `StoreProhibited` panic mid-sentence. Also carries the lookup-table Mandarin front end
+   `StoreProhibited` panic mid-sentence. It now allocates through `tv_alloc` (so the no-PSRAM
+   arena serves them), checks every pointer and returns `TV_OOM` instead of writing through NULL.
+   Also carries the lookup-table Mandarin front end
    (`firmware/main/phonemize_zh.c`, 10,385 words) and the tools that built and accepted it.
 5. `docs` — `PORTING-ZH.md`, the porting log for the Chinese voice and the no-PSRAM memory work.
 

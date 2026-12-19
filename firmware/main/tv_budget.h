@@ -24,6 +24,15 @@
 #ifndef TV_BUDGET_H
 #define TV_BUDGET_H
 
+// PSRAM board measured coefficients for frame_budget(): the fixed reserve, the largest-block
+// reserve, the two per-frame costs and the model's frame ceiling. Values are from the existing
+// board measurements; naming them keeps main.c and the report in sync without changing behaviour.
+#define TV_PSRAM_RESERVED_BYTES   (1200 * 1024)
+#define TV_PSRAM_LARGEST_RESERVE  (64 * 1024)
+#define TV_PSRAM_FRAME_BYTES      2900
+#define TV_PSRAM_FRAME_LARGEST    800
+#define TV_PSRAM_MAX_FRAMES       3000
+
 // Tile scratch bytes by TV_TILE (tools/mem_model.py, fixed(T)); TV_TILE is a compile definition
 // (CMakeLists.txt, engine/tv.c defaults to 64).
 #ifndef TV_TILE

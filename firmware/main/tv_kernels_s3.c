@@ -36,7 +36,7 @@ void *tv_alloc(size_t n) {
                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
-        abort();
+        return NULL;
     }
     return p;
 }

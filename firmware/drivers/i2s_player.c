@@ -84,12 +84,29 @@ int i2s_player_start(const i2s_player_pins *p) {
         .gpio_cfg = {.mclk = p->mclk, .bclk = p->bclk, .ws = p->ws, .dout = p->dout, .din = I2S_GPIO_UNUSED},
     };
     sc.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
-    if (i2s_channel_init_std_mode(tx, &sc) || i2s_channel_enable(tx)) return -2;
+    if (i2s_channel_init_std_mode(tx, &sc)) {
+        i2s_del_channel(tx);
+        tx = NULL;
+        return -2;
+    }
+    if (i2s_channel_enable(tx)) {
+        i2s_del_channel(tx);
+        tx = NULL;
+        return -2;
+    }
     queue = xQueueCreate(8, sizeof(chunk));
-    if (!queue) return -3;
+    if (!queue) {
+        i2s_channel_disable(tx);
+        i2s_del_channel(tx);
+        tx = NULL;
+        return -3;
+    }
     if (xTaskCreatePinnedToCore(player, "player", 4096, NULL, 10, NULL, 0) != pdPASS) {
         vQueueDelete(queue);
         queue = NULL;
+        i2s_channel_disable(tx);
+        i2s_del_channel(tx);
+        tx = NULL;
         return -3;
     }
     return 0;
@@ -122,6 +139,7 @@ void i2s_player_drain(void) {
 void i2s_player_beep(int hz, int ms) {
     int n = rate * ms / 1000;
     int16_t *pcm = tv_alloc((size_t)n * 2);
+    if (!pcm) return;
     for (int i = 0; i < n; i++) {
         float env = i < 240 ? i / 240.0f : (n - i < 240 ? (n - i) / 240.0f : 1.0f);
         float phase = (float)((long long)i * hz % rate) / rate;

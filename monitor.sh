@@ -2,7 +2,7 @@
 # Print the ESP32 serial log and send stdin to the board (Ctrl+C to quit).
 # Usage: ./monitor.sh [-r] [port]
 #   -r    reset the board first, to get the boot log
-#   port  defaults to the first /dev/cu.usbmodem*
+#   port  defaults to the first /dev/cu.usbmodem*, /dev/ttyUSB* or /dev/ttyACM*
 # Typed keys go to the board as they are pressed (the board echoes them and handles
 # backspace); piped input is forwarded too: echo "Hello there." | ./monitor.sh
 set -euo pipefail
@@ -14,9 +14,16 @@ if [ "${1:-}" = "-r" ]; then
     shift
 fi
 
-PORT="${1:-$(ls /dev/cu.usbmodem* 2>/dev/null | head -n1 || true)}"
+first_port() { ls "$@" 2>/dev/null | head -n1 || true; }
+PORT="${1:-}"
 if [ -z "$PORT" ]; then
-    echo "No /dev/cu.usbmodem* found - is the board plugged in?" >&2
+    PORT=$(first_port /dev/cu.usbmodem*)
+    [ -n "$PORT" ] || PORT=$(first_port /dev/ttyUSB*)
+    [ -n "$PORT" ] || PORT=$(first_port /dev/ttyACM*)
+fi
+if [ -z "$PORT" ]; then
+    echo "No serial port found (/dev/cu.usbmodem*, /dev/ttyUSB*, /dev/ttyACM*)." >&2
+    echo "Plug the board in, or pass one explicitly: ./monitor.sh [-r] /dev/ttyUSB0" >&2
     exit 1
 fi
 

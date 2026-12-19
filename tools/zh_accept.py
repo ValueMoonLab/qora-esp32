@@ -16,19 +16,20 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, r"E:\tools\qora-voca-zh\src")
-from build_zh_front import device_form, gold_form          # noqa: E402
+import qora_paths                                          # noqa: E402
+sys.path.insert(0, str(qora_paths.zh_src()))
+from build_zh_front import device_form, gold_form           # noqa: E402
 from tiny_voca import zh_text as Z                          # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--n", type=int, default=3000)
 ap.add_argument("--seed", type=int, default=7)
-ap.add_argument("--bin", default=str(HERE.parent / "out_zh/phonemizer_zh.bin"))
-ap.add_argument("--exe", default=str(HERE.parent / "engine/host/zhtest.exe"))
+ap.add_argument("--bin", default=str(qora_paths.OUT_ZH / "phonemizer_zh.bin"))
+ap.add_argument("--exe", default=str(qora_paths.ROOT / "engine/host/zhtest.exe"))
 args = ap.parse_args()
 
 texts = []
-with open(r"E:\tools\qora-voca-zh\data\corpus\sentences.jsonl", encoding="utf-8") as f:
+with open(qora_paths.speech_corpus(), encoding="utf-8") as f:
     for line in f:
         t = json.loads(line).get("text", "")
         if t:
@@ -36,7 +37,7 @@ with open(r"E:\tools\qora-voca-zh\data\corpus\sentences.jsonl", encoding="utf-8"
 random.seed(args.seed)
 sample = random.sample(texts, min(args.n, len(texts)))
 
-tabs = json.loads((HERE.parent / "out_zh/zh_tables.json").read_text(encoding="utf-8"))
+tabs = json.loads((qora_paths.OUT_ZH / "zh_tables.json").read_text(encoding="utf-8"))
 words = {w: [(int(a), int(b)) for a, b in t] for w, t in tabs["words"].items()}
 chars = {c: [(int(a), int(b)) for a, b in t] for c, t in tabs["chars"].items()}
 # The shipped container packs no zh.seg.* (pack_zh_front.py --seg-limit 0): a top-frequency
@@ -44,7 +45,7 @@ chars = {c: [(int(a), int(b)) for a, b in t] for c, t in tabs["chars"].items()}
 # the sim must not use one either or "C vs table-sim" would compare two different algorithms.
 seg = frozenset()
 
-src = HERE.parent / "out_zh/zh_accept_input.txt"
+src = qora_paths.OUT_ZH / "zh_accept_input.txt"
 src.write_text("\n".join(sample), encoding="utf-8")
 out = subprocess.run([args.exe, args.bin, str(src)], capture_output=True, text=True,
                      encoding="utf-8", errors="replace", timeout=600).stdout
@@ -56,7 +57,7 @@ EXTRA = ["2026年了，AI越来越强。", "请播放周杰伦的《稻香》。
          "人工智能、机器学习、深度学习——它们有什么区别？", "3.14159乘以2等于6.28318。",
          "重庆的银行很多，行长的儿子很行。", "他还了钱，还说对不起。", "六十六岁的老刘买了一个6。",
          "C盘还有多少空间？", "李师傅在做_license_的事。"]
-src2 = HERE.parent / "out_zh/zh_accept_extra.txt"
+src2 = qora_paths.OUT_ZH / "zh_accept_extra.txt"
 src2.write_text("\n".join(EXTRA), encoding="utf-8")
 out2 = subprocess.run([args.exe, args.bin, str(src2)], capture_output=True, text=True,
                       encoding="utf-8", errors="replace", timeout=600).stdout

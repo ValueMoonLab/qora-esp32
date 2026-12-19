@@ -4,16 +4,20 @@ Hard deadline. With --boot, first prints the boot log up to the first READY.
     python tools/console.py --boot "Hello there." "voice F2" "How are you?"
 """
 import argparse, signal, sys, time
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import qora_paths
 import serial
 
 ap = argparse.ArgumentParser()
 ap.add_argument("lines", nargs="*")
-ap.add_argument("--port", default="/dev/cu.usbmodem1201")
+ap.add_argument("--port", default=None, help="serial port (auto-detected if omitted)")
 ap.add_argument("--boot", action="store_true")
 ap.add_argument("--timeout", type=int, default=300)
 args = ap.parse_args()
 signal.signal(signal.SIGALRM, lambda *_: sys.exit("\n[console: hard timeout]"))
 signal.alarm(args.timeout)
+args.port = qora_paths.require_port(args.port)
 
 s = serial.Serial()
 s.port, s.baudrate, s.timeout = args.port, 115200, 0.2

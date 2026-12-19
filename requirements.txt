@@ -1,0 +1,15 @@
+# Host-side Python dependencies for the tools/ scripts (the firmware itself needs none).
+# Install with: pip install -r requirements.txt
+numpy          # engine golden model, export and analysis tools
+torch          # qora-voca-zh model loading and the fp32 reference
+scipy          # signal processing in the analysis scripts
+soundfile      # tools/compare_host.py WAV I/O
+pyserial       # console.py / serial_dump.py / speak_s3.py
+esptool        # flashing and merging firmware images (used by run.sh / release.py)
+huggingface_hub  # optional: model-card / checkpoint downloads
+
+# The Chinese front-end generators also need the qora-voca-zh checkout's own deps:
+#   pip install -e "$QORA_VOCA_ZH_DIR"     # provides `tiny_voca`
+#   pip install pypinyin jieba             # only to regenerate out_zh/zh_tables.json
+# pypinyin and jieba belong to the training repo, not to this firmware repository; the
+# generated tables (phonemizer_zh.bin) do not import them at runtime.

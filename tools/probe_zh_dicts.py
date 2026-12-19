@@ -6,7 +6,10 @@ Questions:
 3. do those differ ONLY for phrases containing a char with multiple readings (polyphone)?
 """
 import sys, json, time
-sys.path.insert(0, r"E:\tools\qora-voca-zh\src")
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import qora_paths
+sys.path.insert(0, str(qora_paths.zh_src()))
 from pypinyin import lazy_pinyin, Style
 from pypinyin.pinyin_dict import pinyin_dict
 from pypinyin.phrases_dict import phrases_dict

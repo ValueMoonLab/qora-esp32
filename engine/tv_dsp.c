@@ -58,6 +58,13 @@ static const fft_plan *plan_for(int n) {           // n = real size (256 or 512)
     p->tw_re = malloc(m / 2 * sizeof(float)); p->tw_im = malloc(m / 2 * sizeof(float));
     p->rw_re = malloc((m + 1) * sizeof(float)); p->rw_im = malloc((m + 1) * sizeof(float));
     p->rev = malloc(m * sizeof(uint16_t));
+    if (!p->tw_re || !p->tw_im || !p->rw_re || !p->rw_im || !p->rev) {
+        free(p->tw_re); free(p->tw_im); free(p->rw_re); free(p->rw_im); free(p->rev);
+        p->tw_re = p->tw_im = p->rw_re = p->rw_im = NULL;
+        p->rev = NULL;
+        p->m = 0;
+        return NULL;
+    }
     for (int j = 0; j < m / 2; j++) { p->tw_re[j] = (float)cos(-2 * M_PI * j / m); p->tw_im[j] = (float)sin(-2 * M_PI * j / m); }
     for (int k = 0; k <= m; k++) { p->rw_re[k] = (float)cos(-2 * M_PI * k / n); p->rw_im[k] = (float)sin(-2 * M_PI * k / n); }
     int bits = 0;
@@ -96,8 +103,9 @@ static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
 }
 
 // rfft of n real values -> n/2+1 bins, via a complex FFT of size n/2.
-static void rfft(const float *x, int n, float *re, float *im, float *zr, float *zi) {
+static int rfft(const float *x, int n, float *re, float *im, float *zr, float *zi) {
     const fft_plan *p = plan_for(n);
+    if (!p) return -1;
     int m = n / 2;
     for (int k = 0; k < m; k++) { zr[k] = x[2 * k]; zi[k] = x[2 * k + 1]; }
     cfft(p, zr, zi, 0);
@@ -109,11 +117,13 @@ static void rfft(const float *x, int n, float *re, float *im, float *zr, float *
         re[k] = er + wr * orr - wi * oi;
         im[k] = ei + wr * oi + wi * orr;
     }
+    return 0;
 }
 
 // irfft: n/2+1 bins -> n real values (imaginary parts of DC and Nyquist ignored, like torch).
-static void irfft(const float *re, const float *im, int n, float *x, float *zr, float *zi) {
+static int irfft(const float *re, const float *im, int n, float *x, float *zr, float *zi) {
     const fft_plan *p = plan_for(n);
+    if (!p) return -1;
     int m = n / 2;
     for (int k = 0; k < m; k++) {
         float ar = re[k], ai = k ? im[k] : 0.0f;
@@ -129,16 +139,17 @@ static void irfft(const float *re, const float *im, int n, float *x, float *zr, 
     cfft(p, zr, zi, 1);
     float inv = 1.0f / m;
     for (int k = 0; k < m; k++) { x[2 * k] = zr[k] * inv; x[2 * k + 1] = zi[k] * inv; }
+    return 0;
 }
 
 // exp(FFT(cepstrum)) as a complex response: causal part at the start of the buffer,
 // anticausal part (reversed) at its end.
-static void cepstrum_response(const float *causal, int nc, const float *anti, int na, int n,
-                              float *re, float *im, float *buf, float *tr, float *ti) {
+static int cepstrum_response(const float *causal, int nc, const float *anti, int na, int n,
+                             float *re, float *im, float *buf, float *tr, float *ti) {
     memset(buf, 0, n * sizeof(float));
     memcpy(buf, causal, nc * sizeof(float));
     for (int i = 0; i < na; i++) buf[n - na + i] = anti[na - 1 - i];
-    rfft(buf, n, re, im, tr, ti);
+    if (rfft(buf, n, re, im, tr, ti)) return -1;
     for (int k = 0; k <= n / 2; k++) {
         float mag = fast_expf(re[k] < -14 ? -14 : re[k] > 6 ? 6 : re[k]);
         float sn, cs;
@@ -146,6 +157,7 @@ static void cepstrum_response(const float *causal, int nc, const float *anti, in
         re[k] = mag * cs;
         im[k] = mag * sn;
     }
+    return 0;
 }
 
 // Two knobs for the harmonic branch, runtime-settable so a listening A/B can be produced without a
@@ -288,7 +300,7 @@ void tv_set_harm_tilt(float amount, float f_ref_hz, float lo_db, float hi_db) {
     g_tilt_n = 0; g_tilt_sum = 0.0f; g_tilt_max = 0.0f;
 }
 
-static void response(branch *b, const sources *src, int j) {
+static int response(branch *b, const sources *src, int j) {
     const int T = src->T;
     if (b->harmonic) {
         const int steps = TV_HOP / SYNTH_HOP;
@@ -299,7 +311,8 @@ static void response(branch *b, const sources *src, int j) {
         for (int i = 0; i < CEP_CAUSAL; i++) causal[i] = 0.5f * (a[i] + c[i]) * lifter(i, 0);
         for (int i = 0; i < CEP_ANTI; i++) anti[i] = 0.5f * (a[CEP_CAUSAL + i] + c[CEP_CAUSAL + i]) * lifter(i, 1);
         causal[0] += src->h[(size_t)(sub / steps) * 98 + CEP_CAUSAL + CEP_ANTI + sub % steps];
-        cepstrum_response(causal, CEP_CAUSAL, anti, CEP_ANTI, SYNTH_FFT, b->rr, b->ri, b->buf, b->tr, b->ti);
+        if (cepstrum_response(causal, CEP_CAUSAL, anti, CEP_ANTI, SYNTH_FFT, b->rr, b->ri, b->buf, b->tr, b->ti))
+            return -1;
         if (g_tilt_amt > 0.0f) {
             // Gate on the model's own per-frame log-energy (channel 0 of the harmonic mel), which is the
             // signal that actually says "this frame is a release" - no audio-side level guessing.
@@ -327,12 +340,14 @@ static void response(branch *b, const sources *src, int j) {
         const float *a = src->n + (size_t)(sub / steps) * 36;
         for (int i = 0; i < NOISE_CEP; i++) ncep[i] = a[i] * lifter(i, 0);
         ncep[0] += a[NOISE_CEP + sub % steps];
-        cepstrum_response(ncep, NOISE_CEP, NULL, 0, NOISE_FFT, b->rr, b->ri, b->buf, b->tr, b->ti);
+        if (cepstrum_response(ncep, NOISE_CEP, NULL, 0, NOISE_FFT, b->rr, b->ri, b->buf, b->tr, b->ti))
+            return -1;
     }
+    return 0;
 }
 
 // Process the next frame; appends the samples that became final to the fifo.
-static void branch_step(branch *b, sources *src) {
+static int branch_step(branch *b, sources *src) {
     const int fft_n = b->fft, hop = b->hop, m = b->m;
     if (m == 0) {
         for (int i = 0; i < fft_n; i++) b->win[i] = next_source(b, src);
@@ -341,16 +356,16 @@ static void branch_step(branch *b, sources *src) {
         for (int i = fft_n - hop; i < fft_n; i++) b->win[i] = next_source(b, src);
     }
     uint64_t t0 = tv_time_us();
-    response(b, src, m);
+    if (response(b, src, m)) return -1;
     tv_prof[TV_CORE_ID()][TV_P_VOC_CEP] += tv_time_us() - t0;
     t0 = tv_time_us();
     for (int i = 0; i < fft_n; i++) b->seg[i] = b->win[i] * b->window[i];
-    rfft(b->seg, fft_n, b->re, b->im, b->tr, b->ti);
+    if (rfft(b->seg, fft_n, b->re, b->im, b->tr, b->ti)) return -1;
     for (int k = 0; k < b->bins; k++) {
         float x = b->re[k] * b->rr[k] - b->im[k] * b->ri[k], y = b->re[k] * b->ri[k] + b->im[k] * b->rr[k];
         b->re[k] = x; b->im[k] = y;
     }
-    irfft(b->re, b->im, fft_n, b->seg, b->tr, b->ti);
+    if (irfft(b->re, b->im, fft_n, b->seg, b->tr, b->ti)) return -1;
     for (int i = 0; i < fft_n; i++) {
         b->ola[i] += b->seg[i] * b->window[i];
         b->env[i] += b->win2[i];
@@ -368,17 +383,20 @@ static void branch_step(branch *b, sources *src) {
     memset(b->env + fft_n - hop, 0, hop * sizeof(float));
     b->m++;
     tv_prof[TV_CORE_ID()][TV_P_VOC_SHAPE] += tv_time_us() - t0;
+    return 0;
 }
 
 typedef struct {
     branch *b;
     sources *src;
     int target;                 // run until this many samples were produced
+    int err;
 } branch_job;
 
 static void branch_run(void *arg) {
     branch_job *j = arg;
-    while (j->b->produced < j->target && j->b->m < j->b->frames) branch_step(j->b, j->src);
+    while (j->b->produced < j->target && j->b->m < j->b->frames)
+        if (branch_step(j->b, j->src)) { j->err = -1; break; }
 }
 
 // Trim of the vocoder's explicit noise excitation. The model predicts a noise-branch cepstrum per
@@ -426,6 +444,10 @@ void tv_set_deringer(float depth, float fc_hz, float start_db, float end_db) {
 int tv_vocoder_stream(const float *h, const float *n, const float *f0, const float *noise, uint64_t seed, int T,
                       tv_audio_fn sink, void *user) {
     const int S = T * TV_HOP;
+    if (!plan_for(SYNTH_FFT) || !plan_for(NOISE_FFT)) {
+        fprintf(stderr, "tv: vocoder out of memory (FFT plan tables)\n");
+        return -1;
+    }
     branch *hb = tv_alloc(sizeof(branch)), *nb = tv_alloc(sizeof(branch));
     float *out = tv_alloc(VOC_BLOCK * sizeof(float));
     // The last allocations of a sentence, on the chip with no PSRAM. Report instead of writing
@@ -458,8 +480,13 @@ int tv_vocoder_stream(const float *h, const float *n, const float *f0, const flo
     while (emitted < S) {
         // Both branches advance on their own core until they cover the next block.
         int target = emitted + VOC_BLOCK < S ? emitted + VOC_BLOCK : S;
-        branch_job jh = {hb, &src, target}, jn = {nb, &src, target};
+        branch_job jh = {hb, &src, target, 0}, jn = {nb, &src, target, 0};
         tv_parallel2(branch_run, &jh, &jn);
+        if (jh.err || jn.err) {
+            fprintf(stderr, "tv: vocoder FFT plan failure\n");
+            tv_free(hb); tv_free(nb); tv_free(out);
+            return -1;
+        }
         int k = target - emitted;
         if (!gate) {
             for (int i = 0; i < k; i++) out[i] = hb->fifo[i] + g_noise_gain * nb->fifo[i];

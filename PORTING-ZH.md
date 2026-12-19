@@ -1,6 +1,7 @@
 # Porting qora-voca-zh (Chinese) to ESP32-S3
 
-Status: **model side validated on PC; on-device Chinese front end in progress.**
+Status: **done — the on-device Chinese front end shipped and was measured on the Cardputer
+(ESP32-S3FN8, no PSRAM).**
 This is the route where the 4.5M Chinese checkpoint reuses the English ESP32-S3 port
 (`engine/` + `firmware/`) instead of writing a new runtime.
 
@@ -69,12 +70,19 @@ Plan (in progress, `tools/build_zh_front.py` → `out_zh/phonemizer.bin`):
 * measured reference-C host cost: 3.09 s of audio in 0.78 s; the S3 PIE kernels are the on-device
   number to confirm (English board: RTF 0.75, ~700 MMAC/s, first audio ~1 s).
 
+**Cardputer (no PSRAM), measured:** the frame budget is not the PSRAM formula above but the
+phase-aware arena model in `firmware/main/tv_budget.h`. After `i2s_player_drain()` the arena run is
+180,176 B, which funds **42 frames / 30 tokens** (the worst observed single char is 42 frames); RTF
+on the board is **≈ 3.8** (0.35 s of audio in 1.34 s). The Waveshare numbers above remain the
+PSRAM-board behaviour.
+
 ## Chinese front end: what shipped (done)
 
 `tools/build_zh_front.py` → `out_zh/zh_tables.json` → `tools/pack_zh_front.py` →
 `out_zh/phonemizer_zh.bin` (**980 KB**, 6 MB partition) → `firmware/main/phonemize_zh.c`, which
-implements the same `tvp_init/tvp_phonemize/tvp_reset/tvp_ready` seam as `phonemize.cpp`, so
-`main.c` is untouched. Build it with `-DTV_ZH_FRONTEND=ON` (`build_zh.bat`), which drops
+implements the same `tvp_init` / `tvp_phonemize` / `tvp_error` API as `phonemize.cpp` (see
+`firmware/main/phonemize.h`); the front-end seam is unchanged. Build it with
+`-DTV_ZH_FRONTEND=ON` (`build_zh.bat`), which drops
 `phonemize.cpp` + the 5.4 MB `dizione` dictionary and the C++ runtime from the image.
 
 Tables only, no runtime dictionary: WORDS 10385 entries (1700 corpus words + 8685 polyphone phrases
@@ -103,9 +111,10 @@ on the full corpus, exact-sentence agreement with gold went **98.93% → 93.07%*
 jieba's DAG max-probability + HMM, so the frequency table *merges* spans jieba splits (`粉红墙`,
 `一十一`, `先把油`) and injects wrong boundaries — a bigger error class than the one it removed. Closing
 the remaining ~1% would mean porting Viterbi+HMM (and the log-frequency table) to the device, which is
-not worth 1.07 points of `<sp>` placement. So `--seg-limit` defaults to **0**, `zh.seg.*` is absent,
-and `phonemize_zh.c` treats an absent table as "no hints" (the seam stays for a real segmentation
-table later).
+not worth 1.07 points of `<sp>` placement. So `--seg-limit` defaults to **0** and `zh.seg.*` is
+absent from the shipped container. `phonemize_zh.c` still validates the blobs if a container carries
+them, but they take no part in tokenization (the seam stays for a real DAG/HMM segmentation table
+later).
 
 ### Board build: it compiles and links on ESP32-S3 (done)
 
@@ -135,13 +144,15 @@ none; recursive git clone dies with `curl 56 schannel`) comes from
 `idf_subs2.py`: per-submodule SHA from `git submodule status`, codeload tarball via `curl -C -`,
 retry, flatten the `<repo>-<sha>/` prefix.
 
-### Still open
+### Still open / known limitations
 
-* flashing + on-device numbers: RTF, PSRAM frame budget, and listening checks on the hard cases
-  (多音字 重庆/银行/还了, digit strings, `《稻香》`, Latin mixed into Chinese) — needs the board;
-* the buzzy/electronic timbre is a spectrum-and-training-data ceiling (host engine vs PC is
-  0.88 dB mel L1, 2.8 cents F0, 0.00% voicing flips — quantization is not the bottleneck), not a
-  porting bug.
+* ~~flashing + on-device numbers~~ **closed**: the Cardputer run measured RTF ≈ 3.8, a 42-frame /
+  30-token budget, and six sentences / 78 characters with **TOTAL LOST 0** (see the Cardputer
+  section below). The hard cases (多音字, digit strings, `《稻香》`, Latin mixed into Chinese) were
+  exercised there; more subjective listening is still worth doing.
+* The buzzy/electronic timbre is a spectrum-and-training-data ceiling (host engine vs PC is 0.88 dB
+  mel L1, 2.8 cents F0, 0.00% voicing flips — quantization is not the bottleneck), not a porting
+  bug. Still open as a model-quality item.
 
 ## Cardputer 上板实测（ESP32-S3FN8：8 MB flash，无 PSRAM）
 

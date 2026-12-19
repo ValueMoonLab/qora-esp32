@@ -1,42 +1,40 @@
 """Pack the table-only Chinese front end into a TVQ1 phonemizer partition.
 
 Reads out_zh/zh_tables.json (tools/build_zh_front.py --dump) and writes out_zh/phonemizer_zh.bin
-with the blobs firmware/main/phonemize_zh.c expects:
+with the blobs firmware/main/phonemize_zh.c expects. Parallel arrays, all little-endian:
 
-  zh.meta      i32[16]  version, n_words, n_chars, max_word_chars, id_bos, id_eos, id_sp, id_unk,
-                        n_trans, cjk_lo, cjk_hi, n_punct, first_phone, pad x3
-  zh.words.bin u8[]     records, 8-byte aligned entries:
-                        [0]  u8  len (bytes of the utf-8 word, 1..max_word_chars*3)
-                        [1..3] pad
-                        [4..5] u16 token count
-                        [6..7] u16 word char count
-                        [8..]  utf-8 bytes, NUL padded to 8-byte boundary? (no: entries are variable)
-  ...
+  zh.meta       i32[16]  version, n_words, n_chars, max_word_chars, id_bos, id_eos, id_sp, id_unk,
+                         n_trans, cjk_lo, cjk_hi, n_punct, first_phone, n_seg, pad x2
+  zh.words.key  i8[]     concatenated NUL-terminated utf-8 words, sorted by bytes (UTF-8 order ==
+                         codepoint order, so the C binary search compares memcmp-style)
+  zh.words.koff i32[]    n+1 byte offsets into zh.words.key
+  zh.words.tok  i32[]    concatenated tokens, id | tone << 16
+  zh.words.toff i32[]    n+1 token offsets
+  zh.chars.*    the same four arrays for the single-char default reading (the fallback)
+  zh.trans      i32[]    ascii/fullwidth punctuation translate pairs (from_cp, to_cp)
+  zh.punct      i32[]    (cp, id) pairs for the pause tokens
+  zh.seg.key    i8[]     optional, only when --seg-limit > 0: NUL-terminated utf-8 words
+  zh.seg.koff   i32[]    n+1 byte offsets into zh.seg.key
 
-Keeping it dead simple for C: three parallel arrays instead of a packed record.
-
-  zh.words.key   u8[]     concatenated NUL-terminated utf-8 words, sorted by bytes (UTF-8 order ==
-                          codepoint order, so the C binary search compares bytes directly)
-  zh.words.koff  i32[]    n+1 byte offsets into zh.words.key
-  zh.words.tok   i32[]    concatenated tokens, (id | tone << 16)
-  zh.words.toff  i32[]    n+1 token offsets
-  zh.chars.*     same four arrays for the single-char fallback
-  zh.trans       i32[]    ascii/fullwidth punctuation translate pairs (from_cp, to_cp)
-  zh.punct       i32[]    (cp, id) pairs for the pause tokens
+The shipped container has no zh.seg.* (the default --seg-limit is 0): a top-frequency segmentation
+table measured WORSE than no table, see PORTING-ZH.md. Keys are stored as int8 only because the
+TVQ1 writer knows f32/i8/i32; the bytes are raw text, not numeric samples.
 
 Usage: python tools/pack_zh_front.py [--tables out_zh/zh_tables.json] [--out out_zh/phonemizer_zh.bin]
 """
 import argparse, json, struct, sys
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import qora_paths
 import numpy as np
 from export_zh import write_container            # same TVQ1 writer as the model container
-sys.path.insert(0, r"E:\tools\qora-voca-zh\src")
+sys.path.insert(0, str(qora_paths.zh_src()))
 from tiny_voca import zh_text as Z
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--tables", default="out_zh/zh_tables.json")
-ap.add_argument("--out", default="out_zh/phonemizer_zh.bin")
+ap.add_argument("--tables", default=str(qora_paths.OUT_ZH / "zh_tables.json"))
+ap.add_argument("--out", default=str(qora_paths.OUT_ZH / "phonemizer_zh.bin"))
 ap.add_argument("--max-word", type=int, default=8)
 ap.add_argument("--seg-limit", type=int, default=0,
                 help="pack at most N segmentation-hint words into zh.seg.* (0 = none, the shipped "

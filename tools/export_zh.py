@@ -12,15 +12,16 @@ Only three things differ from the English export tools: the front end (pypinyin 
 tokens, tone carried by the parallel `stress` channel with 6 levels), three voices instead of two,
 and Chinese calibration sentences. Everything numeric is tools/tvq.py, the engine spec.
 """
-import argparse, copy, json, math, os, sys, wave
+import argparse, copy, json, math, sys, wave
 from pathlib import Path
 import numpy as np
 import torch
 
 HERE = Path(__file__).resolve().parent
-ZH_REPO = Path(os.environ.get("QORA_VOCA_ZH_DIR", HERE.parents[1] / "qora-voca-zh")).resolve()
-sys.path.insert(0, str(ZH_REPO / "src"))
 sys.path.insert(0, str(HERE))
+import qora_paths                                            # noqa: E402
+sys.path.insert(0, str(qora_paths.zh_src()))
+ZH_REPO = qora_paths.ZH_REPO
 from tiny_voca.infer import load_model, limit_peak          # noqa: E402
 from tiny_voca import zh_text                                # noqa: E402
 from tvq import Golden, weight_int8, conv_as_matrix          # noqa: E402
@@ -159,7 +160,7 @@ def write_wav(path, clips, sample_rate=24000):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", default=str(ZH_REPO / "release" / "qora-voca-zh.pt"))
-    ap.add_argument("--output", default=str(HERE.parent / "out_zh"))
+    ap.add_argument("--output", default=str(qora_paths.OUT_ZH))
     ap.add_argument("--test-sentence", type=int, default=0)
     ap.add_argument("--test-voice", type=int, default=0)
     ap.add_argument("--no-wav", action="store_true")
@@ -258,6 +259,20 @@ def main():
         if base in g8.w and name.endswith((".weight", ".bias")):
             continue
         tensors[name] = value.astype(np.float32)
+    # Optional voice-name table the console uses for `voice <name>` (main.c reads this tensor
+    # when present, else falls back to F2/M2/M3). i8 [num_voices][8]: ASCII, NUL-padded.
+    names = np.zeros((len(cfg.speakers), 8), dtype=np.int8)
+    for i, sp in enumerate(cfg.speakers):
+        if not isinstance(sp, str):
+            raise ValueError(f"cfg.speakers[{i}] is not a string: {sp!r}")
+        try:
+            raw = sp.encode("ascii")
+        except UnicodeEncodeError as e:
+            raise ValueError(f"cfg.speakers[{i}] is not ASCII: {sp!r}") from e
+        if len(raw) > 7:
+            raise ValueError(f"cfg.speakers[{i}] = {sp!r} exceeds 7 bytes (voice.names holds 7 + NUL)")
+        names[i, :len(raw)] = np.frombuffer(raw, dtype=np.int8)
+    tensors["voice.names"] = names
     size = write_container(out / "tvoca.bin", tensors)
     int8_bytes = sum(v.nbytes for k, v in tensors.items() if k.endswith(".wq"))
     print(f"\ntvoca.bin: {size / 1e6:.2f} MB ({int8_bytes / 1e6:.2f} MB int8 weights, {len(tensors)} tensors)")

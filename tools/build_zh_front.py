@@ -19,14 +19,17 @@ Usage: python tools/build_zh_front.py [--limit N] [--dump out_zh/zh_front.json]
 """
 import argparse, json, os, re, sys, time, unicodedata
 from collections import Counter
+from pathlib import Path
 
-sys.path.insert(0, r"E:\tools\qora-voca-zh\src")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import qora_paths
+
+sys.path.insert(0, str(qora_paths.zh_src()))
 from pypinyin import lazy_pinyin, Style
 from pypinyin.pinyin_dict import pinyin_dict
 from pypinyin.phrases_dict import phrases_dict
 from tiny_voca import zh_text as Z
 
-CORPUS = r"E:\tools\qora-voca-zh\data\corpus\sentences.jsonl"
 MAX_WORD = 8            # longest phrase entry to keep (device does longest-match over this)
 CJK = re.compile(r"[\u4e00-\u9fff]")
 P_EMPTY = {}
@@ -294,7 +297,7 @@ def main():
     args = ap.parse_args()
 
     sentences = []
-    with open(CORPUS, encoding="utf-8") as f:
+    with open(qora_paths.speech_corpus(), encoding="utf-8") as f:
         for line in f:
             d = json.loads(line)
             t = d.get("text") or d.get("sentence") or d.get("transcript") or ""

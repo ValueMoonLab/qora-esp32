@@ -17,12 +17,28 @@ int tv_file_open(tv_file *f, const void *data, size_t size) {
     uint32_t version, count;
     memcpy(&version, p + 4, 4);
     memcpy(&count, p + 8, 4);
-    if (version != 1 || 16 + (size_t)count * sizeof(tv_entry) > size) return -1;
+    if (version != 1) return -1;
+    uint64_t header_end = 16 + (uint64_t)count * sizeof(tv_entry);
+    if (header_end > size) return -1;
     f->base = p;
     f->entries = (const tv_entry *)(p + 16);
     f->count = count;
-    for (uint32_t i = 0; i < count; i++)
-        if ((size_t)f->entries[i].offset + f->entries[i].nbytes > size) return -1;
+    for (uint32_t i = 0; i < count; i++) {
+        const tv_entry *e = &f->entries[i];
+        if (e->dtype >= 3 || e->ndim > 4 || !memchr(e->name, 0, sizeof e->name)) return -1;
+        if (e->offset % 16 || e->offset < header_end) return -1;
+        if ((uint64_t)e->offset + e->nbytes > size) return -1;
+        uint64_t nelem = 1, itemsize = e->dtype == TV_I8 ? 1 : 4;
+        for (uint32_t j = 0; j < e->ndim; j++) {
+            if (e->shape[j] && nelem > UINT64_MAX / e->shape[j]) return -1;
+            nelem *= e->shape[j];
+        }
+        if (nelem > UINT64_MAX / itemsize) return -1;
+        uint64_t nbytes = nelem * itemsize;
+        if (nbytes > UINT32_MAX || nbytes != e->nbytes) return -1;
+        for (uint32_t j = e->ndim; j < 4; j++)
+            if (e->shape[j] > 1) return -1;
+    }
     return 0;
 }
 
@@ -35,7 +51,8 @@ const tv_entry *tv_file_find(const tv_file *f, const char *name) {
 const void *tv_file_get(const tv_file *f, const char *name, uint32_t dtype, uint32_t nelem) {
     const tv_entry *e = tv_file_find(f, name);
     static const uint32_t size[] = {4, 1, 4};
-    if (!e || e->dtype != dtype || e->nbytes != nelem * size[dtype]) return NULL;
+    if (!e || e->dtype != dtype || dtype > 2) return NULL;
+    if ((uint64_t)nelem * size[dtype] != e->nbytes) return NULL;
     return f->base + e->offset;
 }
 
@@ -65,7 +82,9 @@ static const float *getf(loader *L, const char *fmt, const char *prefix, uint32_
 // Mandarin 45) and voice counts (2 vs 3).
 static const float *get_rows(loader *L, const char *name, uint32_t *rows) {
     const tv_entry *e = tv_file_find(&L->m->file, name);
-    if (!e || e->dtype != TV_F32 || e->ndim != 2 || e->shape[1] != TV_C || !e->shape[0]) {
+    uint64_t nbytes = e ? (uint64_t)e->shape[0] * TV_C * 4 : 0;
+    if (!e || e->dtype != TV_F32 || e->ndim != 2 || e->shape[1] != TV_C || !e->shape[0] ||
+        nbytes > UINT32_MAX || e->nbytes != (uint32_t)nbytes) {
         if (!L->failed) {
             snprintf(L->m->error, sizeof L->m->error, "missing or malformed tensor %s", name);
             L->failed = 1;
@@ -203,7 +222,7 @@ int tv_model_init(tv_model *m, const void *data, size_t size) {
     tv_kernels_init();
     if (tv_file_open(&m->file, data, size)) {
         snprintf(m->error, sizeof m->error, "not a TVQ1 file");
-        return -1;
+        goto fail;
     }
     loader L = {m, 0};
     uint32_t rows;
@@ -250,12 +269,16 @@ int tv_model_init(tv_model *m, const void *data, size_t size) {
         g_slut = malloc((size_t)maxn);
         if (!g_slut) {
             snprintf(m->error, sizeof m->error, "no memory for shared softmax_lut (%d bytes)", maxn);
-            return -1;
+            goto fail;
         }
         g_slut_n = maxn;
         for (int i = 0; i < 11; i++) m->block_storage[i].softmax_lut = g_slut;
     }
-    return L.failed ? -1 : 0;
+    if (L.failed) goto fail;
+    return 0;
+fail:
+    tv_model_free(m);
+    return -1;
 }
 
 // bias is usually an alias of the container's float array: only a private copy (project's folded
@@ -454,7 +477,7 @@ static int scratch_alloc(scratch *s, int T) {
     if (!s->q8 || !s->kh || !s->vt || !s->vacc[0] || !s->vacc[1] || !s->h || !s->qkv || !s->y ||
         !s->ln2 || !s->cos_t || !s->sin_t || !s->i8 || !s->g8 || !s->acc) {
         scratch_free(s);
-        return -1;
+        return TV_OOM;
     }
     memset(s->vt, 0, vsize);                                            // keys past T stay 0
     TV_PROF(TV_P_ROPE, rotary_rows(0, T, s->cos_t, s->sin_t));
@@ -654,7 +677,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
 // x [T][C] is the residual input (overwritten); out receives the final LayerNorm (may alias x).
 static int stack_forward(ctx *c, const tv_stack *st, const char *name, float *x, int T, float *out) {
     scratch s;
-    if (scratch_alloc(&s, T)) return -1;
+    if (scratch_alloc(&s, T)) return TV_OOM;
     char buf[96];
     for (int i = 0; i < st->count; i++) {
         snprintf(buf, sizeof buf, "%s.blocks.%d", name, i);
@@ -680,7 +703,7 @@ static int predict_durations(ctx *c, const tv_model *m, const float *hidden, con
     float *out = xmalloc((size_t)N * 2 * sizeof(float));
     if (!win || !h1 || !h2 || !q || !acc || !out) {
         tv_free(win); tv_free(h1); tv_free(h2); tv_free(q); tv_free(acc); tv_free(out);
-        return -1;
+        return TV_OOM;
     }
     windows3(hidden, N, TV_C, win);
     quantize(win, N * 3 * TV_C, m->dur1.in_scale, q);
@@ -770,13 +793,13 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
         if (ids[t] < 0 || ids[t] >= m->vocab_size || stress[t] < 0 || stress[t] >= m->stress_levels) return -1;
     // ---- text encoder
     float *x = xmalloc((size_t)N * TV_C * sizeof(float)), *hidden = xmalloc((size_t)N * TV_C * sizeof(float));
-    if (!x || !hidden) { tv_free(x); tv_free(hidden); return -1; }
+    if (!x || !hidden) { tv_free(x); tv_free(hidden); return TV_OOM; }
     for (int t = 0; t < N; t++)
         for (int i = 0; i < TV_C; i++)
             x[t * TV_C + i] = m->tokens[ids[t] * TV_C + i] + m->stress[stress[t] * TV_C + i] + m->voices[voice * TV_C + i];
     if (stack_forward(&c, &m->encoder, "encoder", x, N, hidden)) {
         tv_free(x); tv_free(hidden);
-        return -1;
+        return TV_OOM;
     }
     // End-of-life frees (pure lifetime edit, no value changes). Measured with engine/host/peak.c:
     // the vocoder-phase peak drops from 2674 to 1905 B/frame, the duration phase loses 768 B/token
@@ -784,10 +807,10 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
     tv_free(x); x = NULL;                               // hidden holds the encoder result
     // ---- durations
     int32_t *dur = xmalloc((size_t)N * sizeof(int32_t));
-    if (!dur) { tv_free(hidden); return -1; }
+    if (!dur) { tv_free(hidden); return TV_OOM; }
     if (predict_durations(&c, m, hidden, ids, N, opt->speed > 0 ? opt->speed : 1.0f, dur)) {
         tv_free(hidden); tv_free(dur);
-        return -1;
+        return TV_OOM;
     }
     if (opt->force_durations) memcpy(dur, opt->force_durations, N * sizeof(int32_t));
     dbg(&c, "durations", TV_I32, dur, 1, N);
@@ -804,7 +827,7 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
     uint8_t *vowel = xmalloc(T);
     if (!frames || !ph || !vowel) {
         tv_free(frames); tv_free(ph); tv_free(vowel); tv_free(hidden); tv_free(dur);
-        return -1;
+        return TV_OOM;
     }
     for (int t = 0, f = 0; t < N; t++) {
         int owned = dur[t] < 1 ? 1 : dur[t];
@@ -824,10 +847,10 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
     // ---- prosody
     if (stack_forward(&c, &m->prosody, "prosody_stack", frames, T, ph)) {
         tv_free(frames); tv_free(ph); tv_free(vowel); tv_free(dur);
-        return -1;
+        return TV_OOM;
     }
     float *pros = xmalloc((size_t)T * 3 * sizeof(float));
-    if (!pros) { tv_free(frames); tv_free(ph); tv_free(vowel); tv_free(dur); return -1; }
+    if (!pros) { tv_free(frames); tv_free(ph); tv_free(vowel); tv_free(dur); return TV_OOM; }
     float *ac_in = frames;                              // reuse
     for (int f = 0; f < T; f++) {
         const float *row = ph + (size_t)f * TV_C;
@@ -851,7 +874,7 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
     float *ac = ph;                                     // final LN of the acoustic stack overwrites ph
     if (stack_forward(&c, &m->acoustic, "acoustic_stack", ac_in, T, ac)) {
         tv_free(frames); tv_free(ph); tv_free(pros); tv_free(dur);
-        return -1;
+        return TV_OOM;
     }
     tv_free(frames); frames = NULL;                     // ac_in aliased frames; ac (ph) feeds the vocoder
     dbg(&c, "acoustic", TV_F32, ac, T, TV_C);
@@ -860,14 +883,14 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
     res->audio = opt->on_audio ? NULL : xmalloc((size_t)S * sizeof(float));
     if (!opt->on_audio && !res->audio) {
         tv_free(dur); tv_free(ph); tv_free(pros);
-        return -1;
+        return TV_OOM;
     }
     long voc = tv_vocode(m, ac, pros, T, opt, res->audio);
     if (voc < 0) {
         tv_free(res->audio); res->audio = NULL;
         tv_free(dur);
         tv_free(ph); tv_free(pros);
-        return -1;
+        return TV_OOM;
     }
     c.saturations += voc;
     res->n_samples = S;

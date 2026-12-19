@@ -12,8 +12,13 @@ the container, so it is a candidate to move out of RAM entirely.
 """
 import struct, math
 
-BIN = r"E:\tools\tiny-voca-esp32s3\out_zh\tvoca.bin"
-d = open(BIN, "rb").read()
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import qora_paths
+
+BIN = qora_paths.tvoca_bin()
+d = BIN.read_bytes()
 assert d[:4] == b"TVQ1", d[:4]
 ver, count = struct.unpack_from("<II", d, 4)
 ESZ = 64 + 8 * 4

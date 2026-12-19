@@ -42,56 +42,130 @@ static struct {
     int cjk_lo, cjk_hi;
     int trans_from[ZH_MAX_PAIRS], trans_to[ZH_MAX_PAIRS], n_trans;
     int punct_cp[ZH_MAX_PAIRS], punct_id[ZH_MAX_PAIRS], n_punct;
-    zh_table words, chars, seg;
+    zh_table words, chars;
     int max_word;
 } Z;
 
-static const int32_t *blob_i32(const tv_file *f, const char *name, int *count) {
+static const int32_t *blob_i32_n(const tv_file *f, const char *name, int *count, size_t *bytes) {
     const tv_entry *e = tv_file_find(f, name);
-    if (!e) return NULL;
+    if (!e || e->dtype != TV_I32) return NULL;
     if (count) *count = (int)(e->nbytes / sizeof(int32_t));
+    if (bytes) *bytes = e->nbytes;
     return (const int32_t *)(f->base + e->offset);
 }
 
-static const char *blob_u8(const tv_file *f, const char *name) {
-    const tv_entry *e = tv_file_find(f, name);
-    return e ? (const char *)(f->base + e->offset) : NULL;
+static const int32_t *blob_i32(const tv_file *f, const char *name, int *count) {
+    return blob_i32_n(f, name, count, NULL);
 }
 
-// keys + offsets only. Optional: an absent table means "no segmentation hints" (n = 0), which is
-// what the shipped Chinese container does - a frequency-word segmentation table measurably LOWERED
-// agreement with the PC reference (exact 98.93% -> 93.07% on 10696 sentences), because greedy
-// longest-match over a top-N list is not jieba's DAG+HMM. Kept as a seam for a future real
-// segmentation table; no recompile needed, only a repack with the blobs present.
-static int load_keys(tv_file *f, const char *prefix, zh_table *t) {
+static const char *blob_u8_n(const tv_file *f, const char *name, size_t *bytes) {
+    const tv_entry *e = tv_file_find(f, name);
+    if (!e || e->dtype != TV_I8) return NULL;
+    if (bytes) *bytes = e->nbytes;
+    return (const char *)(f->base + e->offset);
+}
+
+// Validate a NUL-terminated, byte-sorted key table. Used for the word/char tables and also for an
+// optional zh.seg.* table, which the shipped container does not need: a frequency-word segmentation
+// table measurably LOWERED agreement with the PC reference (exact 98.93% -> 93.07% on 10696
+// sentences), because greedy longest-match over a top-N list is not jieba's DAG+HMM. The optional
+// blobs are still checked when present, but they take no part in tokenization.
+static int validate_keys(const char *prefix, const char *keys, size_t keys_bytes,
+                         const int32_t *koff, int nk) {
+    if (!keys || !koff || nk < 2) {
+        snprintf(Z.err, sizeof Z.err, "%s key table incomplete", prefix);
+        return -1;
+    }
+    int n = nk - 1;
+    if (koff[0] < 0 || (uint64_t)koff[n] > keys_bytes) {
+        snprintf(Z.err, sizeof Z.err, "%s.koff outside key blob", prefix);
+        return -1;
+    }
+    for (int i = 1; i <= n; i++)
+        if (koff[i] < koff[i - 1]) {
+            snprintf(Z.err, sizeof Z.err, "%s.koff not monotonic at %d", prefix, i);
+            return -1;
+        }
+    for (int i = 0; i < n; i++) {
+        int32_t a = koff[i], b = koff[i + 1];
+        if (a < 0 || b <= a) {
+            snprintf(Z.err, sizeof Z.err, "%s.koff empty range at %d", prefix, i);
+            return -1;
+        }
+        size_t len = (size_t)(b - a);
+        if (len < 2 || len > ZH_MAX_ENTRY) {
+            snprintf(Z.err, sizeof Z.err, "%s key %d has unreasonable length %u", prefix, i, (unsigned)len);
+            return -1;
+        }
+        if (keys[b - 1] != '\0' || memchr(keys + a, '\0', len - 1)) {
+            snprintf(Z.err, sizeof Z.err, "%s key %d is not a single NUL-terminated string", prefix, i);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int validate_tokens(const char *prefix, const int32_t *tok, size_t tok_bytes,
+                           const int32_t *toff, int nt, int n) {
+    size_t tok_count = tok_bytes / sizeof(int32_t);
+    if (!tok || !toff || nt < n + 1) {
+        snprintf(Z.err, sizeof Z.err, "%s token offsets incomplete", prefix);
+        return -1;
+    }
+    if (toff[0] < 0 || (uint64_t)toff[n] > tok_count) {
+        snprintf(Z.err, sizeof Z.err, "%s.toff outside token blob", prefix);
+        return -1;
+    }
+    for (int i = 1; i <= n; i++)
+        if (toff[i] < toff[i - 1]) {
+            snprintf(Z.err, sizeof Z.err, "%s.toff not monotonic at %d", prefix, i);
+            return -1;
+        }
+    return 0;
+}
+
+static int validate_optional_keys(tv_file *f, const char *prefix) {
     char name[64];
-    int n = 0;
-    t->tok = NULL;
-    t->toff = NULL;
-    t->n = 0;
+    size_t keys_bytes = 0, tok_bytes = 0;
+    int nk = 0, nt = 0;
     snprintf(name, sizeof name, "%s.key", prefix);
-    t->keys = blob_u8(f, name);
+    const char *keys = blob_u8_n(f, name, &keys_bytes);
     snprintf(name, sizeof name, "%s.koff", prefix);
-    t->koff = blob_i32(f, name, &n);
-    if (!t->keys && !t->koff) return 0;            // absent: fine, hints disabled
-    if (!t->keys || !t->koff || n < 2) return -1;  // half a table is a corrupt container
-    t->n = n - 1;
+    const int32_t *koff = blob_i32(f, name, &nk);
+    snprintf(name, sizeof name, "%s.tok", prefix);
+    const int32_t *tok = blob_i32_n(f, name, NULL, &tok_bytes);
+    snprintf(name, sizeof name, "%s.toff", prefix);
+    const int32_t *toff = blob_i32(f, name, &nt);
+    if (!keys && !koff && !tok && !toff) return 0;   // absent: fine, not used
+    if (!keys || !koff) {
+        snprintf(Z.err, sizeof Z.err, "%s key table incomplete", prefix);
+        return -1;
+    }
+    if (validate_keys(prefix, keys, keys_bytes, koff, nk)) return -1;
+    // pack_zh_front.py writes only key+koff for the optional hints; tok/toff are optional extras.
+    if ((tok || toff) && validate_tokens(prefix, tok, tok_bytes, toff, nt, nk - 1)) return -1;
     return 0;
 }
 
 static int load_table(tv_file *f, const char *prefix, zh_table *t) {
     char name[64];
-    int n = 0;
+    size_t keys_bytes = 0, tok_bytes = 0;
+    int nk = 0, nt = 0;
     snprintf(name, sizeof name, "%s.key", prefix);
-    t->keys = blob_u8(f, name);
+    t->keys = blob_u8_n(f, name, &keys_bytes);
     snprintf(name, sizeof name, "%s.koff", prefix);
-    t->koff = blob_i32(f, name, &n);
+    t->koff = blob_i32(f, name, &nk);
     snprintf(name, sizeof name, "%s.tok", prefix);
-    t->tok = blob_i32(f, name, NULL);
+    t->tok = blob_i32_n(f, name, NULL, &tok_bytes);
     snprintf(name, sizeof name, "%s.toff", prefix);
-    t->toff = blob_i32(f, name, NULL);
-    if (!t->keys || !t->koff || !t->tok || !t->toff || n < 2) return -1;
-    t->n = n - 1;                       // koff/toff hold n+1 entries
+    t->toff = blob_i32(f, name, &nt);
+    if (!t->keys || !t->koff || !t->tok || !t->toff || nk < 2) {
+        snprintf(Z.err, sizeof Z.err, "%s table incomplete", prefix);
+        return -1;
+    }
+    t->n = nk - 1;                      // koff/toff hold n+1 entries
+    if (validate_keys(prefix, t->keys, keys_bytes, t->koff, nk)) return -1;
+    if (validate_tokens(prefix, t->tok, tok_bytes, t->toff, nt, t->n)) return -1;
     return 0;
 }
 
@@ -127,17 +201,11 @@ int tvp_init(const void *container, size_t size) {
     for (int i = 0; i < nt; i++) { Z.trans_from[i] = tr[2 * i]; Z.trans_to[i] = tr[2 * i + 1]; }
     Z.n_trans = nt;
     if (load_table(&f, "zh.words", &Z.words) || load_table(&f, "zh.chars", &Z.chars) ||
-        load_keys(&f, "zh.seg", &Z.seg)) {
-        snprintf(Z.err, sizeof Z.err, "zh tables incomplete");
-        return -1;
-    }
-    if ((int)Z.words.n != meta[1] || (int)Z.chars.n != meta[2] || (int)Z.seg.n != meta[13]) {
+        validate_optional_keys(&f, "zh.seg"))
+        return -1;                          // the validators write the specific reason to Z.err
+    if ((int)Z.words.n != meta[1] || (int)Z.chars.n != meta[2]) {
         snprintf(Z.err, sizeof Z.err, "zh table size mismatch (words %d/%d chars %d/%d)",
                  Z.words.n, (int)meta[1], Z.chars.n, (int)meta[2]);
-        return -1;
-    }
-    if (meta_n > 13 && meta[13] < 0) {
-        snprintf(Z.err, sizeof Z.err, "bad zh.seg size");
         return -1;
     }
     Z.ready = 1;
@@ -169,6 +237,7 @@ static int utf8_decode(const char *s, size_t len, int *cps, int max) {
         i += (size_t)extra + 1;
         if (ok) cps[n++] = cp;
     }
+    if (n == max && i < len) return -1;               // more codepoints than the static buffer holds
     return n;
 }
 
@@ -274,13 +343,6 @@ static void emit_piece(out_t *o, const int *cps, int a, int b, char *keybuf) {
         }
         if (hit >= 0) {
             push_word(o, &Z.words, hit);
-        } else if (hit == -2) {
-            begin_word(o);                             // segmentation word: no <sp> inside it
-            for (int k = 0; k < span; k++) {
-                int cb = utf8_encode(cps[i + k], keybuf);
-                int e = table_find(&Z.chars, keybuf, cb);
-                if (e >= 0) push_entry(o, &Z.chars, e);
-            }
         } else {
             int kb = utf8_encode(cps[i], keybuf);
             int e = table_find(&Z.chars, keybuf, kb);
@@ -296,6 +358,7 @@ int tvp_phonemize(const char *text, int32_t *ids, int32_t *stress, int max) {
     static int cps[ZH_MAX_CP];
     static char keybuf[ZH_MAX_ENTRY];
     int n = utf8_decode(text, strlen(text), cps, ZH_MAX_CP);
+    if (n < 0) { snprintf(Z.err, sizeof Z.err, "text too long (>%d codepoints)", ZH_MAX_CP); return -1; }
 
     // normalize: ASCII -> fullwidth punctuation, 3+ dots -> ellipsis, collapse whitespace
     int m = 0;

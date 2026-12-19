@@ -12,3 +12,6 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="boards/cardputer/partitions.csv"
 # The app panic-loops on this board (StoreProhibited during model init). Halt instead of rebooting so
 # one serial capture gets the whole backtrace rather than a tail cut short by each auto-reboot.
 CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT=y
+# The Chinese front end is pure C (phonemize_zh.c); this board never builds the dizione C++ port,
+# so drop the C++ exception machinery the shared defaults enable for the English path.
+# CONFIG_COMPILER_CXX_EXCEPTIONS is not set

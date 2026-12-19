@@ -56,6 +56,7 @@ typedef struct {
     const int32_t *golden_durations;
     float *prosody;
     int prosody_rows;
+    int oom;
 } run_state;
 
 static void on_tensor(void *user, const char *name, int dtype, const void *data, int rows, int cols) {
@@ -63,14 +64,17 @@ static void on_tensor(void *user, const char *name, int dtype, const void *data,
     static const char *stages[] = {"encoder.final", "durations", "prosody_stack.final", "acoustic_stack.final", "audio"};
     for (int i = 0; i < 5; i++)
         if (!strcmp(name, stages[i])) printf("  %-22s at %7.1f ms\n", name, (esp_timer_get_time() - s->t0) / 1000.0);
-    if (!strcmp(name, "durations")) {
+    if (!strcmp(name, "durations") && s->golden_durations) {
         int differ = 0;
         for (int i = 0; i < cols; i++) differ += ((const int32_t *)data)[i] != s->golden_durations[i];
         printf("  durations vs golden: %d of %d differ\n", differ, cols);
     }
     if (!strcmp(name, "prosody")) {
-        s->prosody = tv_alloc((size_t)rows * cols * 4);
-        memcpy(s->prosody, data, (size_t)rows * cols * 4);
+        if (s->prosody) return;
+        float *p = tv_alloc((size_t)rows * cols * 4);
+        if (!p) { s->oom = 1; return; }
+        memcpy(p, data, (size_t)rows * cols * 4);
+        s->prosody = p;
         s->prosody_rows = rows;
     }
 }
@@ -79,17 +83,40 @@ static tv_model model;
 static tv_file test;
 static int have_test;
 
+static int test_entry(const char *name, const tv_entry **out, uint32_t dtype, uint32_t ndim, int rows) {
+    const tv_entry *e = tv_file_find(&test, name);
+    if (!e || e->dtype != dtype || e->ndim != ndim || (rows >= 0 && e->shape[0] != (uint32_t)rows) ||
+        !e->shape[0] || !tv_file_get(&test, name, dtype, e->shape[0])) {
+        printf("test vector incomplete: %s\n", name);
+        return -1;
+    }
+    if (out) *out = e;
+    return 0;
+}
+
 static void run_test(void) {
     if (!have_test) { printf("no test vector\n"); return; }
-    const tv_entry *ids_e = tv_file_find(&test, "ids"), *noise_e = tv_file_find(&test, "noise");
-    int n = ids_e->shape[0];
-    run_state st = {.golden_durations = tv_file_get(&test, "durations", TV_I32, n)};
-    tv_options opt = {.speed = 1.0f, .noise = (const float *)(test.base + noise_e->offset), .debug = on_tensor, .debug_user = &st};
+    const tv_entry *ids_e = NULL, *noise_e = tv_file_find(&test, "noise");
+    if (test_entry("ids", &ids_e, TV_I32, 1, -1)) return;
+    int n = (int)ids_e->shape[0];
+    if (test_entry("stress", NULL, TV_I32, 1, n) || test_entry("voice", NULL, TV_I32, 1, -1) ||
+        test_entry("durations", NULL, TV_I32, 1, n) || test_entry("noise", NULL, TV_F32, 1, -1))
+        return;
+    const int32_t *ids = tv_file_get(&test, "ids", TV_I32, (uint32_t)n);
+    const int32_t *stress = tv_file_get(&test, "stress", TV_I32, (uint32_t)n);
+    const int32_t *voice = tv_file_get(&test, "voice", TV_I32, 1);
+    const int32_t *golden = tv_file_get(&test, "durations", TV_I32, (uint32_t)n);
+    const float *noise = tv_file_get(&test, "noise", TV_F32, noise_e->shape[0]);
+    if (!ids || !stress || !voice || !golden || !noise) {
+        printf("test vector incomplete: lookup\n");
+        return;
+    }
+    run_state st = {.golden_durations = golden};
+    tv_options opt = {.speed = 1.0f, .noise = noise, .debug = on_tensor, .debug_user = &st};
     tv_result r;
     tv_profile_reset();
     st.t0 = esp_timer_get_time();
-    int rc = tv_synthesize(&model, tv_file_get(&test, "ids", TV_I32, n), tv_file_get(&test, "stress", TV_I32, n), n,
-                           *(const int32_t *)tv_file_get(&test, "voice", TV_I32, 1), &opt, &r);
+    int rc = tv_synthesize(&model, ids, stress, n, *voice, &opt, &r);
     double ms = (esp_timer_get_time() - st.t0) / 1000.0;
     if (rc) { printf("synthesize failed: %d\n", rc); return; }
     double audio_ms = 1000.0 * r.n_samples / TV_SAMPLE_RATE;
@@ -101,13 +128,13 @@ static void run_test(void) {
         o2.debug = NULL;
         tv_result r2;
         int64_t t1 = esp_timer_get_time();
-        if (tv_synthesize(&model, tv_file_get(&test, "ids", TV_I32, n), tv_file_get(&test, "stress", TV_I32, n), n,
-                          *(const int32_t *)tv_file_get(&test, "voice", TV_I32, 1), &o2, &r2) == 0) {
+        if (tv_synthesize(&model, ids, stress, n, *voice, &o2, &r2) == 0) {
             int same = r2.n_samples == r.n_samples && !memcmp(r2.audio, r.audio, (size_t)r.n_samples * 4);
             printf("production path: %.0f ms, audio %s\n", (esp_timer_get_time() - t1) / 1000.0, same ? "bit-identical" : "DIFFERS");
             tv_free(r2.audio); tv_free(r2.durations);
         }
     }
+    if (st.oom) printf("  warning: out of memory, dumped tensors may be incomplete\n");
     if (st.prosody) dump_base64("prosody", st.prosody, (size_t)st.prosody_rows * 12, st.prosody_rows, 3);
     dump_base64("audio", r.audio, (size_t)r.n_samples * 4, 1, r.n_samples);
     tv_free(st.prosody);
@@ -124,6 +151,7 @@ static void run_syn(char *line) {
     rest = line;
     for (int i = 0; i < 4 && rest; i++) rest = strchr(rest + 1, ' ');
     int32_t *ids = tv_alloc(n * 4), *stress = tv_alloc(n * 4);
+    if (!ids || !stress) { printf("ERR out of memory\n"); tv_free(ids); tv_free(stress); return; }
     char *tok = rest ? strtok(rest + 1, " ") : NULL;
     char *ids_s = tok, *str_s = tok ? strtok(NULL, " \r\n") : NULL;
     int ok = ids_s && str_s;
@@ -145,6 +173,7 @@ static void run_syn(char *line) {
            1000.0 * r.n_samples / TV_SAMPLE_RATE, ms, r.qacc_saturations, (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     tv_profile_report();
     int16_t *pcm = tv_alloc((size_t)r.n_samples * 2);
+    if (!pcm) { printf("ERR out of memory for pcm dump\n"); tv_free(r.audio); tv_free(r.durations); return; }
     for (int i = 0; i < r.n_samples; i++) {
         float v = r.audio[i] * 32767.0f;
         pcm[i] = (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
@@ -180,11 +209,11 @@ static int frame_budget(void) {
                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), f);
         return f > 0 ? (int)f : 0;
     }
-    long total = (long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) - 1200 * 1024;
-    long largest = (long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) - 64 * 1024;
-    long frames = total / 2900;
-    if (largest / 800 < frames) frames = largest / 800;
-    if (frames > 3000) frames = 3000;
+    long total = (long)heap_caps_get_free_size(MALLOC_CAP_SPIRAM) - TV_PSRAM_RESERVED_BYTES;
+    long largest = (long)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) - TV_PSRAM_LARGEST_RESERVE;
+    long frames = total / TV_PSRAM_FRAME_BYTES;
+    if (largest / TV_PSRAM_FRAME_LARGEST < frames) frames = largest / TV_PSRAM_FRAME_LARGEST;
+    if (frames > TV_PSRAM_MAX_FRAMES) frames = TV_PSRAM_MAX_FRAMES;
     return frames > 0 ? (int)frames : 0;
 }
 
@@ -194,6 +223,7 @@ typedef struct {
     int fill;
     float peak;
     int64_t t_first;            // when the first samples arrived
+    int oom;                    // a chunk allocation failed: dropped audio
 } stream_state;
 
 #define STREAM_CHUNK 4800
@@ -212,9 +242,13 @@ static void stream_flush(stream_state *st) {
 
 static void on_audio(void *user, const float *x, int n) {
     stream_state *st = user;
+    if (st->oom) return;                             // already reported; drop the rest
     if (!st->t_first) st->t_first = esp_timer_get_time();
     for (int i = 0; i < n; i++) {
-        if (!st->chunk) st->chunk = tv_alloc(STREAM_CHUNK * 2);
+        if (!st->chunk) {
+            st->chunk = tv_alloc(STREAM_CHUNK * 2);
+            if (!st->chunk) { st->oom = 1; return; }  // discard this sample and the rest
+        }
         float v = x[i];
         if (fabsf(v) > st->peak) st->peak = fabsf(v);
         v = v > 0.99f ? 0.99f : v < -0.99f ? -0.99f : v;
@@ -237,10 +271,17 @@ static void mmbench(void) {
     tv_linear L = model.block_storage[6].expand;
     const int K = L.K, N = L.N, npad = (N + 15) / 16 * 16;
     int8_t *w_ps = heap_caps_aligned_alloc(16, (size_t)npad * K + 64, MALLOC_CAP_SPIRAM);
+    if (!w_ps) { printf("mmbench: out of memory for PSRAM weights\n"); return; }
     memcpy(w_ps, L.wq, (size_t)npad * K);
     for (int rows = 16; rows <= 64; rows *= 4) {
         int8_t *x_ps = tv_alloc((size_t)rows * K), *x_in = heap_caps_aligned_alloc(16, (size_t)rows * K + 64, MALLOC_CAP_INTERNAL);
         float *y_ps = tv_alloc((size_t)rows * N * 4), *y_in = rows <= 16 ? heap_caps_malloc((size_t)rows * N * 4, MALLOC_CAP_INTERNAL) : NULL;
+        if (!x_ps || !x_in || !y_ps || (rows <= 16 && !y_in)) {
+            printf("mmbench: out of memory at %d rows\n", rows);
+            tv_free(x_ps); if (x_in) heap_caps_free(x_in);
+            tv_free(y_ps); if (y_in) heap_caps_free(y_in);
+            break;
+        }
         for (int i = 0; i < rows * K; i++) x_ps[i] = x_in[i] = (int8_t)((i * 37) % 127 - 63);
         struct { const char *name; const int8_t *w, *x; float *y; } cfg[] = {
             {"W flash, x PSRAM, y PSRAM", L.wq, x_ps, y_ps}, {"W PSRAM, x PSRAM, y PSRAM", w_ps, x_ps, y_ps},
@@ -281,6 +322,7 @@ static int say_piece(char *text, int voice, unsigned seed, int depth) {
     int n = tvp_phonemize(text, ids, stress, 512);
     if (n == -2 || n > 0) {
         stream_state st = {0};
+        st.oom = 0;
         board_show_text(text);
         tv_profile_reset();
         int budget = frame_budget();
@@ -303,10 +345,12 @@ static int say_piece(char *text, int voice, unsigned seed, int depth) {
             double ms = (esp_timer_get_time() - t0) / 1000.0, audio_ms = 1000.0 * r.n_samples / TV_SAMPLE_RATE;
             printf("  [%d phonemes, %d frames, %.2f s audio, first sound after %.2f s, done after %.2f s, peak %.2f] %s\n",
                    n, r.n_frames, audio_ms / 1000, (st.t_first - t0) / 1e6, ms / 1000, st.peak, text);
+            if (st.oom) printf("  out of memory while streaming: audio is incomplete\n");
             tv_free(r.durations);
             if (profiling) tv_profile_report();
             return 0;
         }
+        if (rc == TV_OOM) { printf("  out of memory, sentence skipped (split it or reboot): %s\n", text); return -1; }
         if (rc != TV_TOO_LONG) { printf("  synthesis failed (%d): %s\n", rc, text); return -1; }
         printf("  TOO_LONG via %s: free %u largest %u\n", tokens_fit ? "frames" : "tokens",
                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -343,26 +387,73 @@ static int say_piece(char *text, int voice, unsigned seed, int depth) {
     return -1;
 }
 
+#define MAX_VOICE_NAMES 16
 static const char *const VOICE_NAMES[] = {"F2", "M2", "M3"};   // qora-voca-zh ships three
+static char voice_name_buf[MAX_VOICE_NAMES][9];                 // 8 ASCII bytes + NUL
+static int voice_name_count;                                   // container names, 0 = fallback
 static int voice_id = 1;      // M2
 
+// Optional voice.names tensor: i8 [num_voices][8], NUL-padded ASCII. The engine does not need it;
+// when it is absent or does not match, the old F2/M2/M3 names are used for the first three voices.
+static void load_voice_names(void) {
+    voice_name_count = 0;
+    const tv_entry *e = tv_file_find(&model.file, "voice.names");
+    if (!e || e->dtype != TV_I8 || e->ndim != 2 || e->shape[1] != 8 ||
+        (int)e->shape[0] != model.num_voices || model.num_voices > MAX_VOICE_NAMES) {
+        if (model.num_voices > (int)(sizeof VOICE_NAMES / sizeof *VOICE_NAMES))
+            printf("voice.names missing: %d voices, only %u named\n", model.num_voices,
+                   (unsigned)(sizeof VOICE_NAMES / sizeof *VOICE_NAMES));
+        return;
+    }
+    const char *p = (const char *)(model.file.base + e->offset);
+    for (int i = 0; i < model.num_voices; i++) {
+        int len = 0;
+        while (len < 8 && p[(size_t)i * 8 + len]) len++;
+        memcpy(voice_name_buf[i], p + (size_t)i * 8, (size_t)len);
+        voice_name_buf[i][len] = 0;
+    }
+    voice_name_count = model.num_voices;
+}
+
+static const char *voice_name(int i) {
+    if (i >= 0 && i < voice_name_count) return voice_name_buf[i];
+    if (i >= 0 && i < (int)(sizeof VOICE_NAMES / sizeof *VOICE_NAMES)) return VOICE_NAMES[i];
+    return "?";
+}
+
 static int voice_find(const char *name) {
-    for (int i = 0; i < model.num_voices && i < (int)(sizeof VOICE_NAMES / sizeof *VOICE_NAMES); i++)
-        if (!strcmp(name, VOICE_NAMES[i])) return i;
+    for (int i = 0; i < model.num_voices && i < MAX_VOICE_NAMES; i++)
+        if (!strcmp(name, voice_name(i))) return i;
     return -1;
 }
 
 static const char *voice_names(void) {
-    static char buf[32];
+    static char buf[MAX_VOICE_NAMES * 9];
     buf[0] = 0;
-    for (int i = 0; i < model.num_voices && i < (int)(sizeof VOICE_NAMES / sizeof *VOICE_NAMES); i++)
-        strcat(strcat(buf, i ? "|" : ""), VOICE_NAMES[i]);
+    for (int i = 0; i < model.num_voices && i < MAX_VOICE_NAMES; i++) {
+        if (i) strcat(buf, "|");
+        strcat(buf, voice_name(i));
+    }
     return buf;
 }
 
+#define SAY_BUF 2048
+// Copy a sentence into SAY_BUF, keeping the two bytes of slack tv_finish_text/tv_split_sentences
+// expect. Oversized input is cut on a UTF-8 codepoint boundary so no multibyte sequence is split.
+static int copy_sentence(char *dst, size_t cap, const char *src) {
+    size_t len = strlen(src), max = cap - 3;
+    if (len <= max) { memcpy(dst, src, len + 1); return 0; }
+    size_t cut = max;
+    while (cut > 0 && ((unsigned char)src[cut] & 0xC0) == 0x80) cut--;
+    memcpy(dst, src, cut);
+    dst[cut] = 0;
+    return 1;
+}
+
 static void say(char *line) {
-    static char buf[2048];
-    snprintf(buf, sizeof buf - 2, "%s", line);
+    static char buf[SAY_BUF];
+    if (copy_sentence(buf, sizeof buf, line))
+        printf("sentence too long, truncated at %u bytes\n", (unsigned)(sizeof buf - 3));
     tv_finish_text(buf);
     say_pieces = 0;
     say_piece_cap = tv_split_piece_cap((long)strlen(buf));
@@ -387,7 +478,7 @@ static int read_line(char *buf, int size) {
             if (n) { n--; fputs("\b \b", stdout); fflush(stdout); }
             continue;
         }
-        if (n < size - 1 && (c >= 0x20 || c >= 0x80)) {
+        if (n < size - 1 && (c >= 0x20 || c == '\t')) {
             buf[n++] = (char)c;
             putchar(c); fflush(stdout);
         }
@@ -395,7 +486,7 @@ static int read_line(char *buf, int size) {
 }
 
 static void run(void *arg) {
-    size_t msize, tsize, psize;
+    size_t msize = 0, tsize = 0, psize = 0;
     int have_model = 0;
     // Board-agnostic budget line. On a PSRAM-less chip this is the only number that says how
     // far the engine can get, and it has to print before model init, which is where such boards die.
@@ -413,8 +504,12 @@ static void run(void *arg) {
     }
     const void *mdata = map_partition("model", &msize), *tdata = map_partition("testvec", &tsize);
     const void *pdata = map_partition("phonemizer", &psize);
-    printf("mapped: model %u bytes @ %p, phonemizer %u bytes @ %p\n",
-           (unsigned)msize, mdata, (unsigned)psize, pdata);
+    printf("mapped: model ");
+    if (mdata) printf("%u bytes @ %p", (unsigned)msize, mdata); else printf("missing");
+    printf(", testvec ");
+    if (tdata) printf("%u bytes @ %p", (unsigned)tsize, tdata); else printf("missing");
+    printf(", phonemizer ");
+    if (pdata) printf("%u bytes @ %p\n", (unsigned)psize, pdata); else printf("missing\n");
     if (!mdata) goto done;
     int64_t t = esp_timer_get_time();
     // Budget line for the acoustic engine. Before the memory work a tile needed ~1 MB of scratch,
@@ -426,10 +521,12 @@ static void run(void *arg) {
                                             : (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     if (!heap_caps_get_free_size(MALLOC_CAP_SPIRAM) && largest_int < 160 * 1024)
         printf("no PSRAM and only %u B largest internal block: model skipped, front end only\n", largest_int);
-    else if (tv_model_init(&model, mdata, msize))
+    else if (tv_model_init(&model, mdata, msize)) {
         printf("model init failed: %s (front end only)\n", model.error);
-    else {
+        tv_model_free(&model);
+    } else {
         have_model = 1;
+        load_voice_names();
         printf("model ready in %.1f ms; internal free %u (largest %u), PSRAM %u\n",
                (esp_timer_get_time() - t) / 1000.0,
                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -461,11 +558,17 @@ static void run(void *arg) {
         else if (!strncmp(line, "voice ", 6)) {
             int v = voice_find(line + 6);                       // F2/M2/M3, whatever the checkpoint has
             if (v < 0) printf("unknown voice (have: %s)\n", voice_names());
-            else { voice_id = v; printf("voice %s\n", VOICE_NAMES[v]); }
+            else { voice_id = v; printf("voice %s\n", voice_name(v)); }
         }
         else if (!strncmp(line, "vol ", 4)) {
-            int v = atoi(line + 4);
-            printf(board_set_volume(v) ? "volume: codec not available\n" : "volume %d%%\n", v < 0 ? 0 : v > 100 ? 100 : v);
+            char *end = NULL;
+            long v = strtol(line + 4, &end, 10);
+            if (end != line + 4) while (*end == ' ' || *end == '\t') end++;
+            if (end == line + 4 || *end) printf("usage: vol 0..100\n");
+            else {
+                if (v < 0) v = 0; else if (v > 100) v = 100;
+                printf(board_set_volume((int)v) ? "volume: codec not available\n" : "volume %ld%%\n", v);
+            }
         }
         else if (!strncmp(line, "PHON ", 5)) {     // debugging: phonemes only
             static int32_t ids[512], st[512];
@@ -479,6 +582,7 @@ static void run(void *arg) {
         fflush(stdout);
     }
 done:
+    if (have_model) tv_model_free(&model);
     printf("tv: finished\n");
     vTaskDelete(NULL);
 }
@@ -490,6 +594,6 @@ void app_main(void) {
     usb_serial_jtag_vfs_use_driver();
     usb_serial_jtag_vfs_set_rx_line_endings(ESP_LINE_ENDINGS_LF);
     setvbuf(stdin, NULL, _IONBF, 0);
-    printf("\n#### tiny-voca firmware ####\n");
+    printf("\n#### qora-esp32 firmware ####\n");
     xTaskCreatePinnedToCore(run, "tv_run", 49152, NULL, 5, NULL, 0);
 }

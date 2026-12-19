@@ -3,12 +3,18 @@
 Same metrics as tools/export_zh.py: log-mel L1 (dB), F0 error (cents), voicing flips.
 """
 import sys, math, json
-sys.path.insert(0, r"E:\tools\tiny-voca-esp32s3\tools")
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import qora_paths
 import numpy as np, soundfile as sf, torch
 
-out = r"E:\tools\tiny-voca-esp32s3\out_zh"
+out = qora_paths.OUT_ZH
 def load(name):
-    x, sr = sf.read(f"{out}\\{name}", dtype="float32")
+    path = out / name
+    if not path.is_file():
+        raise SystemExit(f"missing {path} - run tools/export_zh.py first")
+    x, sr = sf.read(str(path), dtype="float32")
     assert sr == 24000, sr
     return x
 

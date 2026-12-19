@@ -1,18 +1,20 @@
 # Front end switch. Default = English: dizione (espeak-ng port) + phonemize.cpp.
 # -DTV_ZH_FRONTEND=ON: the Chinese model ships a table-only front end (no 5.4 MB of dictionaries,
 # no C++ runtime), same tvp_* API, data in the phonemizer partition (tools/pack_zh_front.py):
-#   idf.py -B build/zh -DBOARD=waveshare_s3_audio -DTV_ZH_FRONTEND=ON build
+#   idf.py -B build/cardputer -DBOARD=cardputer -DTV_ZH_FRONTEND=ON build
 if(TV_ZH_FRONTEND)
     set(TV_FRONTEND_SRCS "phonemize_zh.c")
+    set(TV_FRONTEND_INCLUDES "")
 else()
     file(GLOB DIZIONE_SRCS "${CMAKE_CURRENT_LIST_DIR}/../../third_party/dizione/*.cpp")
     set(TV_FRONTEND_SRCS "phonemize.cpp" ${DIZIONE_SRCS})
+    set(TV_FRONTEND_INCLUDES "../../third_party/dizione")
 endif()
 idf_component_register(
     SRCS "main.c" "tv_kernels_s3.c" "tv_arena.c" "kernels_s3.S" "sentences.c" ${TV_FRONTEND_SRCS}
          "../boards/${BOARD}/board.c" "../drivers/es8311.c" "../drivers/i2s_player.c" "../drivers/ws2812.c"
          "../../engine/tv.c" "../../engine/tv_dsp.c"
-    INCLUDE_DIRS "." "../drivers" "../../engine" "../../third_party/dizione"
+    INCLUDE_DIRS "." "../drivers" "../../engine" ${TV_FRONTEND_INCLUDES}
     REQUIRES esp_partition spi_flash esp_timer esp_driver_usb_serial_jtag esp_driver_i2c esp_driver_i2s esp_driver_rmt)
 target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -Wno-unused-parameter -Wno-format-truncation)
 # Tile size (engine/tv.c honours -DTV_TILE; the buffers scale linearly with it). A board without
