@@ -9,6 +9,10 @@
 # inputtest needs no data files.
 
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter
+# tv.c builds tensor names like "encoder.blocks.3.attention.qkv" (~35 B) in 96-byte buffers.
+# GCC cannot bound the caller-supplied prefix and so flags snprintf as possibly truncated;
+# the names are far shorter, so silence that false positive (and clang's unknown-option note).
+CFLAGS += -Wno-format-truncation -Wno-unknown-warning-option
 
 ENGINE = ../tv.c ../tv_dsp.c ../tv_kernels_ref.c
 
@@ -61,10 +65,13 @@ oom_kernels.o: ../tv_kernels_ref.c ../tv_kernels.h oom_shim.h
 
 # B. longtest: 1024 codepoints accepted, 1025/2000 rejected with "too long".
 LONGTEST = longtest$(EXE)
-PHONEMIZE_ZH = ../../firmware/main/phonemize_zh.c
+# zh_tn.c/h and its generated table inc must be listed so the longtest link also builds
+# zh_tn.o; only the .c sources go on the compile line (the .inc is #included, not compiled).
+PHONEMIZE_ZH = ../../firmware/main/phonemize_zh.c ../../firmware/main/zh_tn.c \
+               ../../firmware/main/zh_tn.h ../../firmware/main/zh_tn_tables.inc
 
 $(LONGTEST): longtest.c $(PHONEMIZE_ZH) $(ENGINE) $(CLOCK) ../../firmware/main/phonemize.h ../tv.h
-	$(CC) $(CFLAGS) -I.. -I../../firmware/main -o $@ longtest.c $(PHONEMIZE_ZH) $(ENGINE) $(CLOCK) -lm
+	$(CC) $(CFLAGS) -I.. -I../../firmware/main -o $@ longtest.c $(filter %.c,$(PHONEMIZE_ZH)) $(ENGINE) $(CLOCK) -lm
 
 # D. inputtest: the portable console input unit in firmware/main/line_input.c.
 INPUTTEST = inputtest$(EXE)
@@ -78,6 +85,13 @@ I2S_STUBS = stubs/driver/i2s_std.h stubs/freertos/FreeRTOS.h stubs/freertos/queu
 
 $(I2STEST): i2stest.c ../../firmware/drivers/i2s_player.c ../../firmware/drivers/i2s_player.h $(I2S_STUBS) ../tv_kernels.h
 	$(CC) $(CFLAGS) -I.. -I../../firmware/drivers -Istubs -o $@ i2stest.c ../../firmware/drivers/i2s_player.c -lm
+
+# E. tntest: the device text normaliser (firmware/main/zh_tn.c) against engine/host/tn_vectors.tsv.
+TNTEST = tntest$(EXE)
+ZH_TN = ../../firmware/main/zh_tn.c ../../firmware/main/zh_tn.h ../../firmware/main/zh_tn_tables.inc
+
+$(TNTEST): tntest.c $(ZH_TN)
+	$(CC) $(CFLAGS) -I../../firmware/main -o $@ tntest.c ../../firmware/main/zh_tn.c
 
 # Everything at once, from the repo root, against the exported Chinese model.
 # inputtest needs no data files.
@@ -108,15 +122,16 @@ endif
 
 ifeq ($(OS),Windows_NT)
 # Accept `mingw32-make oomtest` as well as the .exe name; on POSIX the target is the binary.
-.PHONY: oomtest longtest i2stest inputtest
+.PHONY: oomtest longtest i2stest inputtest tntest
 oomtest: oomtest$(EXE)
 longtest: longtest$(EXE)
 i2stest: i2stest$(EXE)
 inputtest: inputtest$(EXE)
+tntest: tntest$(EXE)
 endif
 
 .PHONY: faulttest
 
 clean:
-	-$(RM) $(TARGET) $(OOMTEST) longtest$(EXE) i2stest$(EXE) inputtest$(EXE)
+	-$(RM) $(TARGET) $(OOMTEST) longtest$(EXE) i2stest$(EXE) inputtest$(EXE) tntest$(EXE)
 	-$(RM) $(OOM_OBJS)

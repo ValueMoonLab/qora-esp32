@@ -29,6 +29,7 @@ from pypinyin import lazy_pinyin, Style
 from pypinyin.pinyin_dict import pinyin_dict
 from pypinyin.phrases_dict import phrases_dict
 from tiny_voca import zh_text as Z
+from tiny_voca import zh_tn
 
 MAX_WORD = 8            # longest phrase entry to keep (device does longest-match over this)
 CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -251,6 +252,7 @@ def segment(piece, words, chars, seg=frozenset()):
 
 
 def device_form(text, words, chars, seg=frozenset()):
+    text = zh_tn.normalize(text)            # same first stage as the device (firmware/main/zh_tn.c)
     ids, stress = [Z.SYMBOL_TO_ID[Z.BOS]], [0]
     unk = Z.SYMBOL_TO_ID[Z.UNK]
     phone_set = {Z.SYMBOL_TO_ID[s] for s in Z.PHONE_SET}

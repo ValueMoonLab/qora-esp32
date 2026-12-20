@@ -3,7 +3,7 @@
 # no C++ runtime), same tvp_* API, data in the phonemizer partition (tools/pack_zh_front.py):
 #   idf.py -B build/cardputer -DBOARD=cardputer -DTV_ZH_FRONTEND=ON build
 if(TV_ZH_FRONTEND)
-    set(TV_FRONTEND_SRCS "phonemize_zh.c")
+    set(TV_FRONTEND_SRCS "phonemize_zh.c" "zh_tn.c")
     set(TV_FRONTEND_INCLUDES "")
 else()
     file(GLOB DIZIONE_SRCS "${CMAKE_CURRENT_LIST_DIR}/../../third_party/dizione/*.cpp")

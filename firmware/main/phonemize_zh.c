@@ -16,9 +16,12 @@
 // NUL-terminated UTF-8, sorted by bytes, so lookup is a binary search and nothing is allocated:
 // the tables stay memory-mapped in flash (about 1 MB, versus 5.4 MB for the English data).
 //
-// Not ported: NFKC. The device path only translates the ASCII punctuation pairs, so fullwidth or
-// compatibility characters in user text are not folded (the corpus contains none).
+// Gold order is text normalisation first: tv_tn_normalize (zh_tn.c) expands numbers, units,
+// currency, dates, times, Latin runs and symbols into Chinese, then the punctuation normalisation
+// below runs on its output.  zh_tn also folds fullwidth/compatibility characters (NFKC), so the
+// ASCII punctuation translation here remains for anything it leaves behind.
 #include "phonemize.h"
+#include "zh_tn.h"
 #include "tv.h"
 #include <stdio.h>
 #include <string.h>
@@ -355,6 +358,15 @@ static void emit_piece(out_t *o, const int *cps, int a, int b, char *keybuf) {
 int tvp_phonemize(const char *text, int32_t *ids, int32_t *stress, int max) {
     if (!Z.ready) { snprintf(Z.err, sizeof Z.err, "phonemizer not initialized"); return -1; }
     if (!text || !*text) { snprintf(Z.err, sizeof Z.err, "text must not be empty"); return -1; }
+    // Number/symbol normalisation on the raw text, exactly as the PC pipeline does
+    // (zh_tn.normalize -> zh_text.normalize).  Digits expand (say "12" -> "十二"), so this needs
+    // a larger buffer than the utterance itself: 6144 B holds 2048 three-byte codepoints.
+    static char tbuf[6144];
+    if (tv_tn_normalize(text, tbuf, sizeof tbuf) != 0) {
+        snprintf(Z.err, sizeof Z.err, "text too long after number normalisation");
+        return -1;
+    }
+    text = tbuf;
     static int cps[ZH_MAX_CP];
     static char keybuf[ZH_MAX_ENTRY];
     int n = utf8_decode(text, strlen(text), cps, ZH_MAX_CP);
