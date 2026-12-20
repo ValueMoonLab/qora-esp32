@@ -20,6 +20,7 @@
 #include "board.h"
 #include "phonemize.h"
 #include "sentences.h"
+#include "line_input.h"
 
 static const void *map_partition(const char *label, size_t *size) {
     const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, label);
@@ -438,21 +439,9 @@ static const char *voice_names(void) {
 }
 
 #define SAY_BUF 2048
-// Copy a sentence into SAY_BUF, keeping the two bytes of slack tv_finish_text/tv_split_sentences
-// expect. Oversized input is cut on a UTF-8 codepoint boundary so no multibyte sequence is split.
-static int copy_sentence(char *dst, size_t cap, const char *src) {
-    size_t len = strlen(src), max = cap - 3;
-    if (len <= max) { memcpy(dst, src, len + 1); return 0; }
-    size_t cut = max;
-    while (cut > 0 && ((unsigned char)src[cut] & 0xC0) == 0x80) cut--;
-    memcpy(dst, src, cut);
-    dst[cut] = 0;
-    return 1;
-}
-
 static void say(char *line) {
     static char buf[SAY_BUF];
-    if (copy_sentence(buf, sizeof buf, line))
+    if (tv_copy_sentence(buf, sizeof buf, line))
         printf("sentence too long, truncated at %u bytes\n", (unsigned)(sizeof buf - 3));
     tv_finish_text(buf);
     say_pieces = 0;
@@ -462,28 +451,10 @@ static void say(char *line) {
     for (int i = 0; i < k; i++) say_piece(parts[i], voice_id, (unsigned)i, 0);
 }
 
-// Line input with echo and backspace (works in idf.py monitor and from scripts).
-static int read_line(char *buf, int size) {
-    int n = 0;
-    for (;;) {
-        int c = fgetc(stdin);
-        if (c == EOF) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
-        if (c == '\r' || c == '\n') {
-            if (n == 0) continue;           // second half of CRLF, or an empty line
-            putchar('\n'); fflush(stdout);
-            buf[n] = 0;
-            return n;
-        }
-        if (c == 0x7f || c == 0x08) {
-            if (n) { n--; fputs("\b \b", stdout); fflush(stdout); }
-            continue;
-        }
-        if (n < size - 1 && (c >= 0x20 || c == '\t')) {
-            buf[n++] = (char)c;
-            putchar(c); fflush(stdout);
-        }
-    }
-}
+// Console glue for tv_read_line: stdin, an echoing putchar, and the 10 ms EOF nap.
+static int console_getc(void) { return fgetc(stdin); }
+static int console_putc(int c) { int r = putchar(c); fflush(stdout); return r; }
+static void console_idle(void) { vTaskDelay(pdMS_TO_TICKS(10)); }
 
 static void run(void *arg) {
     size_t msize = 0, tsize = 0, psize = 0;
@@ -549,7 +520,9 @@ static void run(void *arg) {
     for (;;) {
         printf("READY\ntts> ");
         fflush(stdout);
-        read_line(line, sizeof line);
+        int dropped = 0;
+        int n = tv_read_line(line, sizeof line, console_getc, console_putc, console_idle, &dropped);
+        if (dropped) printf("input too long: kept %d bytes, discarded %d bytes\n", n, dropped);
         if (!strncmp(line, "SYN ", 4)) { if (have_model) run_syn(line); else printf("model unavailable\n"); }
         else if (!strcmp(line, "TEST")) { if (have_model) run_test(); else printf("model unavailable\n"); }
         else if (!strcmp(line, "beep")) board_beep(880, 300);

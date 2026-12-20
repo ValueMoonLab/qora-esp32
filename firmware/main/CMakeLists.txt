@@ -11,7 +11,7 @@ else()
     set(TV_FRONTEND_INCLUDES "../../third_party/dizione")
 endif()
 idf_component_register(
-    SRCS "main.c" "tv_kernels_s3.c" "tv_arena.c" "kernels_s3.S" "sentences.c" ${TV_FRONTEND_SRCS}
+    SRCS "main.c" "line_input.c" "tv_kernels_s3.c" "tv_arena.c" "kernels_s3.S" "sentences.c" ${TV_FRONTEND_SRCS}
          "../boards/${BOARD}/board.c" "../drivers/es8311.c" "../drivers/i2s_player.c" "../drivers/ws2812.c"
          "../../engine/tv.c" "../../engine/tv_dsp.c"
     INCLUDE_DIRS "." "../drivers" "../../engine" ${TV_FRONTEND_INCLUDES}

@@ -4,8 +4,9 @@
 # Windows (MinGW): `mingw32-make CC=gcc` builds tvhost.exe (OS=Windows_NT selects the shim branch).
 # On Windows the clean rule needs `mingw32-make RM=del` (`rm` does not exist in cmd).
 #
-# `make faulttest` runs the WO4 fault-injection/long-input suite against out_zh/ from the
-# repo root (needs the three exported files; exits 2 when they are missing).
+# `make faulttest` runs the WO4/WO5 fault-injection, long-input and console-input suites;
+# the engine tests need the three exported out_zh/ files (exits 2 when they are missing),
+# inputtest needs no data files.
 
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wno-unused-parameter
 
@@ -65,6 +66,12 @@ PHONEMIZE_ZH = ../../firmware/main/phonemize_zh.c
 $(LONGTEST): longtest.c $(PHONEMIZE_ZH) $(ENGINE) $(CLOCK) ../../firmware/main/phonemize.h ../tv.h
 	$(CC) $(CFLAGS) -I.. -I../../firmware/main -o $@ longtest.c $(PHONEMIZE_ZH) $(ENGINE) $(CLOCK) -lm
 
+# D. inputtest: the portable console input unit in firmware/main/line_input.c.
+INPUTTEST = inputtest$(EXE)
+
+$(INPUTTEST): inputtest.c ../../firmware/main/line_input.c ../../firmware/main/line_input.h
+	$(CC) $(CFLAGS) -I../../firmware/main -o $@ inputtest.c ../../firmware/main/line_input.c
+
 # C. i2stest: drives firmware/drivers/i2s_player.c error paths through the stubbed drivers.
 I2STEST = i2stest$(EXE)
 I2S_STUBS = stubs/driver/i2s_std.h stubs/freertos/FreeRTOS.h stubs/freertos/queue.h stubs/freertos/task.h
@@ -73,6 +80,7 @@ $(I2STEST): i2stest.c ../../firmware/drivers/i2s_player.c ../../firmware/drivers
 	$(CC) $(CFLAGS) -I.. -I../../firmware/drivers -Istubs -o $@ i2stest.c ../../firmware/drivers/i2s_player.c -lm
 
 # Everything at once, from the repo root, against the exported Chinese model.
+# inputtest needs no data files.
 ZH = ../../out_zh
 
 # Recipe paths: cmd.exe does not execute forward-slash executable paths.
@@ -87,26 +95,28 @@ FAULT_SEP = /
 endif
 
 ifeq ($(wildcard $(ZH)/tvoca.bin $(ZH)/test0.bin $(ZH)/phonemizer_zh.bin),)
-faulttest: oomtest longtest i2stest
+faulttest: oomtest longtest i2stest inputtest
 	@echo "faulttest: missing out_zh files (need out_zh/tvoca.bin, out_zh/test0.bin, out_zh/phonemizer_zh.bin)"
 	@exit 2
 else
-faulttest: oomtest longtest i2stest
+faulttest: oomtest longtest i2stest inputtest
 	cd ..$(FAULT_SEP).. && $(HOST)$(FAULT_SEP)oomtest$(EXE) $(OUT)$(FAULT_SEP)tvoca.bin $(OUT)$(FAULT_SEP)test0.bin
 	cd ..$(FAULT_SEP).. && $(HOST)$(FAULT_SEP)longtest$(EXE) $(OUT)$(FAULT_SEP)phonemizer_zh.bin
 	cd ..$(FAULT_SEP).. && $(HOST)$(FAULT_SEP)i2stest$(EXE)
+	cd ..$(FAULT_SEP).. && $(HOST)$(FAULT_SEP)inputtest$(EXE)
 endif
 
 ifeq ($(OS),Windows_NT)
 # Accept `mingw32-make oomtest` as well as the .exe name; on POSIX the target is the binary.
-.PHONY: oomtest longtest i2stest
+.PHONY: oomtest longtest i2stest inputtest
 oomtest: oomtest$(EXE)
 longtest: longtest$(EXE)
 i2stest: i2stest$(EXE)
+inputtest: inputtest$(EXE)
 endif
 
 .PHONY: faulttest
 
 clean:
-	-$(RM) $(TARGET) $(OOMTEST) longtest$(EXE) i2stest$(EXE)
+	-$(RM) $(TARGET) $(OOMTEST) longtest$(EXE) i2stest$(EXE) inputtest$(EXE)
 	-$(RM) $(OOM_OBJS)
