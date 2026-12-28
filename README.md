@@ -30,7 +30,7 @@ arena；长段落按标点/递归切分，单字永远装得下。Waveshare 板�
 ## 快速开始
 
 需要一块支持的板子和一根 USB-C 线。仓库本身**不带大文件**；固件与模型由下面的工具产出，或从
-发布页下载。下面的烧录假定 `out/hf/` 已由发布页或 `tools/release.py` 准备好。
+[发布页（GitHub Releases）](https://github.com/ValueMoonLab/qora-esp32/releases)下载（当前版本 **v1.1.0**，固件版本串同为 `1.1.0`，前端含 `zh_tn` 混排归一化）。下面的烧录假定 `out/hf/` 已由发布页或 `tools/release.py` 准备好。
 
 ```bash
 git clone https://github.com/ValueMoonLab/qora-esp32 && cd qora-esp32
